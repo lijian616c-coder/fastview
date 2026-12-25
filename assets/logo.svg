@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- 主体现代电光深蓝→青绿对角渐变 -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E4BFF"/>
+      <stop offset="52%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#00D2D3"/>
+    </linearGradient>
+
+    <!-- 顶角柔和高光 -->
+    <radialGradient id="topGlow" cx="22%" cy="14%" r="68%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 内框玻璃边框高光 -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.60"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#88F2FF" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <!-- 柔和羽化太阳光晕（无硬边） -->
+    <radialGradient id="sunHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFD166" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#FFAA00" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FF9500" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 暖金太阳本体渐变 -->
+    <radialGradient id="sunGrad" cx="36%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#FFF7C2"/>
+      <stop offset="46%" stop-color="#FFD166"/>
+      <stop offset="100%" stop-color="#FF8C00"/>
+    </radialGradient>
+
+    <!-- 前景主山峰纯白微蓝渐变 -->
+    <linearGradient id="mtnFront" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DFF1FF"/>
+    </linearGradient>
+
+    <!-- 后景副山峰冰蓝渐变 -->
+    <linearGradient id="mtnBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BFE9FF" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#66C7FF" stop-opacity="0.76"/>
+    </linearGradient>
+
+    <!-- 极速感斜切光带 -->
+    <linearGradient id="speedBeam" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 圆角卡片裁切区 -->
+    <clipPath id="cardClip">
+      <rect x="24" y="24" width="464" height="464" rx="112" ry="112"/>
+    </clipPath>
+
+    <!-- 内画面取景窗裁切区 -->
+    <clipPath id="frameClip">
+      <rect x="78" y="88" width="356" height="336" rx="52" ry="52"/>
+    </clipPath>
+  </defs>
+
+  <!-- 主图标圆角超椭圆底板 -->
+  <g clip-path="url(#cardClip)">
+    <rect x="24" y="24" width="464" height="464" fill="url(#bgGrad)"/>
+    <rect x="24" y="24" width="464" height="464" fill="url(#topGlow)"/>
+    <polygon points="24,24 272,24 142,488 24,488" fill="url(#speedBeam)"/>
+  </g>
+
+  <!-- 精雕内高光描边 -->
+  <rect x="30" y="30" width="452" height="452" rx="106" ry="106"
+        fill="none" stroke="url(#rimGrad)" stroke-width="10"/>
+
+  <!-- 中央现代相框容器 -->
+  <g clip-path="url(#frameClip)">
+    <rect x="78" y="88" width="356" height="336" fill="#071E4F" fill-opacity="0.34"/>
+
+    <!-- 柔和羽化光晕 + 暖金太阳 -->
+    <circle cx="338" cy="176" r="68" fill="url(#sunHalo)"/>
+    <circle cx="338" cy="176" r="37" fill="url(#sunGrad)"/>
+
+    <!-- 右后方冰蓝副山峰 -->
+    <path d="M 214 430 L 326 264 Q 340 244 356 264 L 468 430 Z" fill="url(#mtnBack)"/>
+
+    <!-- 左前方高亮主山峰 -->
+    <path d="M 44 430 L 194 198 Q 210 174 228 198 L 384 430 Z" fill="url(#mtnFront)"/>
+  </g>
+
+  <!-- 取景相框外描边 -->
+  <rect x="78" y="88" width="356" height="336" rx="52" ry="52"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="16"/>
+</svg>

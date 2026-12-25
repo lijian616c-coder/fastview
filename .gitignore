@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+*.pdb
+
+# Local compiled binary (distributed via GitHub Releases instead of git history)
+/fastview.exe
+
+# Machine-specific Cargo linker config (avoid leaking local paths)
+/.cargo/config.toml
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp

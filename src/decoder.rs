@@ -1,0 +1,285 @@
+use crate::exif_meta::ImageMeta;
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::imageops::FilterType;
+use image::{AnimationDecoder, DynamicImage, ImageReader};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::time::Duration;
+
+/// GPU 纹理最大安全边长（兼顾超清细节与显存效率）
+const MAX_TEXTURE_DIM: u32 = 8192;
+/// 动图单张最大解码帧数保护（避免超长动图撑爆内存）
+const MAX_ANIM_FRAMES: usize = 300;
+/// 底部缩略图最大边长
+pub const THUMB_MAX_DIM: u32 = 160;
+
+#[derive(Clone)]
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub delay: Duration,
+}
+
+#[derive(Clone)]
+pub struct DecodedImage {
+    pub frames: Vec<DecodedFrame>,
+    pub meta: ImageMeta,
+    pub byte_size: usize,
+}
+
+impl DecodedImage {
+    pub fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+}
+
+pub fn decode_full(path: &Path) -> Result<DecodedImage, String> {
+    let mut meta = ImageMeta::read_exif(path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 1. SVG 矢量高清渲染
+    if ext == "svg" {
+        return decode_svg(path, meta);
+    }
+
+    // 2. GIF 动图（完整逐帧解码）
+    if ext == "gif" {
+        if let Ok(img) = decode_gif(path, meta.clone()) {
+            return Ok(img);
+        }
+    }
+
+    // 3. WebP（自动检测是否为动态 WebP）
+    if ext == "webp" {
+        if let Ok(Some(img)) = decode_animated_webp(path, meta.clone()) {
+            return Ok(img);
+        }
+    }
+
+    // 4. 通用静态光栅图（JPEG 自动走 SIMD zune-jpeg，PNG/WebP/BMP/TIFF/ICO/TGA/QOI 等）
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("无法打开文件: {}", e))?
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图像格式: {}", e))?;
+
+    if let Some(fmt) = reader.format() {
+        meta.format_name = format!("{:?}", fmt).to_ascii_uppercase();
+    }
+
+    let mut dyn_img = reader
+        .decode()
+        .map_err(|e| format!("图像解码失败: {}", e))?;
+
+    // 自动应用 EXIF 拍摄方向纠偏
+    dyn_img = apply_exif_orientation(dyn_img, meta.orientation);
+    meta.orig_width = dyn_img.width();
+    meta.orig_height = dyn_img.height();
+    meta.frame_count = 1;
+
+    // 超大尺寸（>8192px）自动高质量等比缩放供 GPU 纹理安全渲染
+    if dyn_img.width() > MAX_TEXTURE_DIM || dyn_img.height() > MAX_TEXTURE_DIM {
+        dyn_img = dyn_img.resize(MAX_TEXTURE_DIM, MAX_TEXTURE_DIM, FilterType::Triangle);
+    }
+
+    let rgba_img = dyn_img.to_rgba8();
+    let (w, h) = rgba_img.dimensions();
+    let rgba = rgba_img.into_raw();
+    let byte_size = rgba.len();
+
+    Ok(DecodedImage {
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay: Duration::from_millis(100),
+        }],
+        meta,
+        byte_size,
+    })
+}
+
+/// 快速解码缩略图（供底部缩略图栏使用，低内存消耗）
+pub fn decode_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "svg" {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        return rasterize_svg(&bytes, THUMB_MAX_DIM);
+    }
+
+    let meta = ImageMeta::read_exif(path);
+    let reader = ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+
+    let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    dyn_img = apply_exif_orientation(dyn_img, meta.orientation);
+    let thumb = dyn_img.thumbnail(THUMB_MAX_DIM, THUMB_MAX_DIM).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    Ok((w, h, thumb.into_raw()))
+}
+
+fn decode_gif(path: &Path, mut meta: ImageMeta) -> Result<DecodedImage, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let decoder = GifDecoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let raw_frames = decoder
+        .into_frames()
+        .take(MAX_ANIM_FRAMES)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    if raw_frames.is_empty() {
+        return Err("GIF 无有效帧".to_string());
+    }
+
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    let mut byte_size = 0usize;
+    let first_buf = raw_frames[0].buffer();
+    meta.orig_width = first_buf.width();
+    meta.orig_height = first_buf.height();
+    meta.format_name = "GIF".to_string();
+
+    for f in raw_frames {
+        let (num, den) = f.delay().numer_denom_ms();
+        let ms = if den == 0 { 100 } else { (num / den).max(16) };
+        let buf = f.into_buffer();
+        let (w, h) = buf.dimensions();
+        let rgba = buf.into_raw();
+        byte_size += rgba.len();
+        frames.push(DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay: Duration::from_millis(ms as u64),
+        });
+    }
+    meta.frame_count = frames.len();
+
+    Ok(DecodedImage {
+        frames,
+        meta,
+        byte_size,
+    })
+}
+
+fn decode_animated_webp(path: &Path, mut meta: ImageMeta) -> Result<Option<DecodedImage>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let decoder = WebPDecoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+    if !decoder.has_animation() {
+        return Ok(None);
+    }
+
+    let raw_frames = decoder
+        .into_frames()
+        .take(MAX_ANIM_FRAMES)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    if raw_frames.len() <= 1 {
+        return Ok(None);
+    }
+
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    let mut byte_size = 0usize;
+    let first_buf = raw_frames[0].buffer();
+    meta.orig_width = first_buf.width();
+    meta.orig_height = first_buf.height();
+    meta.format_name = "WEBP (动图)".to_string();
+
+    for f in raw_frames {
+        let (num, den) = f.delay().numer_denom_ms();
+        let ms = if den == 0 { 100 } else { (num / den).max(16) };
+        let buf = f.into_buffer();
+        let (w, h) = buf.dimensions();
+        let rgba = buf.into_raw();
+        byte_size += rgba.len();
+        frames.push(DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay: Duration::from_millis(ms as u64),
+        });
+    }
+    meta.frame_count = frames.len();
+
+    Ok(Some(DecodedImage {
+        frames,
+        meta,
+        byte_size,
+    }))
+}
+
+fn decode_svg(path: &Path, mut meta: ImageMeta) -> Result<DecodedImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取 SVG 失败: {}", e))?;
+    let (w, h, rgba) = rasterize_svg(&bytes, 2048)?;
+    meta.format_name = "SVG".to_string();
+    meta.orig_width = w;
+    meta.orig_height = h;
+    meta.frame_count = 1;
+    let byte_size = rgba.len();
+
+    Ok(DecodedImage {
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay: Duration::from_millis(100),
+        }],
+        meta,
+        byte_size,
+    })
+}
+
+fn rasterize_svg(bytes: &[u8], target_max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let opt = resvg::usvg::Options::default();
+    let tree =
+        resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| format!("SVG 解析失败: {}", e))?;
+    let sz = tree.size();
+    let sw = sz.width().max(1.0);
+    let sh = sz.height().max(1.0);
+    let scale = (target_max_dim as f32 / sw.max(sh)).clamp(0.1, 16.0);
+    let w = (sw * scale).round().max(1.0) as u32;
+    let h = (sh * scale).round().max(1.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)
+        .ok_or_else(|| "无法分配 SVG 渲染缓冲".to_string())?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // tiny_skia 输出为预乘 alpha 的 RGBA，反预乘回标准 RGBA 供 egui 正确渲染
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255) / a).min(255) as u8;
+        }
+    }
+    Ok((w, h, rgba))
+}
+
+fn apply_exif_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
