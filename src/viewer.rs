@@ -484,7 +484,7 @@ impl FastViewApp {
 
         let Some(cur_path) = self.list.current().cloned() else {
             self.active = None;
-            ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+            ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速浏览".to_string()));
             return;
         };
 
@@ -965,7 +965,7 @@ impl FastViewApp {
                         let next_path = siblings[next_idx].clone();
                         self.open_cad(ctx, &next_path, Some((siblings, next_idx)));
                     } else {
-                        ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+                        ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速浏览".to_string()));
                     }
                 }
                 Err(e) => {
@@ -983,7 +983,7 @@ impl FastViewApp {
         self.close_pdf();
         match trash::delete(&path) {
             Ok(()) => {
-                ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+                ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速浏览".to_string()));
                 self.set_toast(format!(
                     "已将 PDF 移入回收站: {}",
                     path.file_name().and_then(|s| s.to_str()).unwrap_or("")
@@ -1990,7 +1990,7 @@ impl FastViewApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
                     ui.label(
-                        RichText::new("FastView 极速看图")
+                        RichText::new("FastView 极速浏览")
                             .size(28.0)
                             .strong()
                             .color(Color32::from_rgb(235, 240, 250)),
@@ -2992,7 +2992,7 @@ impl FastViewApp {
 
         if cancel {
             self.close_pdf();
-            ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+            ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速浏览".to_string()));
         } else if let Some((path, pwd)) = submit_pwd {
             self.open_pdf(ctx, &path, Some(pwd), None);
         }
@@ -3596,7 +3596,7 @@ impl eframe::App for FastViewApp {
                         self.pending_video = Some((next_path, sibs, next_idx));
                     } else {
                         ctx.send_viewport_cmd(ViewportCommand::Title(
-                            "FastView 极速看图".to_string(),
+                            "FastView 极速浏览".to_string(),
                         ));
                     }
                 }

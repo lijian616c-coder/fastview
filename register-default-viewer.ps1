@@ -19,7 +19,7 @@ $iconSpec = "`"$exe`",0"
 
 Write-Output ">>> 1. 注册 ProgID ($progId / $pdfProgId / $cadProgId / $videoProgId) 与 Applications\fastview.exe..."
 New-Item -Path "$classes\$progId\DefaultIcon" -Force | Out-Null
-Set-ItemProperty -Path "$classes\$progId" -Name "(Default)" -Value "FastView 极速看图图像"
+Set-ItemProperty -Path "$classes\$progId" -Name "(Default)" -Value "FastView 图像文件"
 Set-ItemProperty -Path "$classes\$progId\DefaultIcon" -Name "(Default)" -Value $iconSpec
 New-Item -Path "$classes\$progId\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$classes\$progId\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
@@ -43,7 +43,7 @@ New-Item -Path "$classes\$videoProgId\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$classes\$videoProgId\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 
 New-Item -Path "$classes\Applications\fastview.exe\DefaultIcon" -Force | Out-Null
-Set-ItemProperty -Path "$classes\Applications\fastview.exe" -Name "FriendlyAppName" -Value "FastView 极速看图"
+Set-ItemProperty -Path "$classes\Applications\fastview.exe" -Name "FriendlyAppName" -Value "FastView 极速浏览"
 Set-ItemProperty -Path "$classes\Applications\fastview.exe\DefaultIcon" -Name "(Default)" -Value $iconSpec
 New-Item -Path "$classes\Applications\fastview.exe\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$classes\Applications\fastview.exe\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
@@ -51,7 +51,7 @@ Set-ItemProperty -Path "$classes\Applications\fastview.exe\shell\open\command" -
 Write-Output ">>> 2. 注册所有常见图片、视频、.pdf 及 .dwg/.dxf 的打开方式与右键菜单..."
 $capKey = "HKCU:\Software\FastView\Capabilities"
 New-Item -Path "$capKey\FileAssociations" -Force | Out-Null
-Set-ItemProperty -Path $capKey -Name "ApplicationName" -Value "FastView 极速看图"
+Set-ItemProperty -Path $capKey -Name "ApplicationName" -Value "FastView 极速浏览"
 Set-ItemProperty -Path $capKey -Name "ApplicationDescription" -Value "极速纯净的 Rust GPU 原生图片、视频、PDF 与 CAD 查看器"
 Set-ItemProperty -Path $capKey -Name "ApplicationIcon" -Value $iconSpec
 New-Item -Path "HKCU:\Software\RegisteredApplications" -Force | Out-Null
@@ -65,10 +65,10 @@ foreach ($ext in $exts) {
     # RegisteredApplications 文件关联声明
     Set-ItemProperty -Path "$capKey\FileAssociations" -Name $ext -Value $progId
 
-    # 图片右键快捷菜单“使用 FastView 极速看图打开”
+    # 图片右键快捷菜单“使用 FastView 极速浏览打开”
     $ctx = "$classes\SystemFileAssociations\$ext\shell\FastViewOpen"
     New-Item -Path "$ctx\command" -Force | Out-Null
-    Set-ItemProperty -Path $ctx -Name "(Default)" -Value "使用 FastView 极速看图打开"
+    Set-ItemProperty -Path $ctx -Name "(Default)" -Value "使用 FastView 极速浏览打开"
     Set-ItemProperty -Path $ctx -Name "Icon" -Value $iconSpec
     Set-ItemProperty -Path "$ctx\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 }
@@ -108,13 +108,15 @@ foreach ($ext in $videoExts) {
 }
 
 Write-Output ">>> 3. 更新开始菜单快捷方式（绑定全新 LOGO 图标）..."
-$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速看图.lnk"
+$oldStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速看图.lnk"
+if (Test-Path $oldStartMenu) { Remove-Item $oldStartMenu -Force -ErrorAction SilentlyContinue }
+$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速浏览.lnk"
 $ws = New-Object -ComObject WScript.Shell
 $sc = $ws.CreateShortcut($startMenu)
 $sc.TargetPath = $exe
 $sc.WorkingDirectory = $PSScriptRoot
 $sc.IconLocation = if (Test-Path $ico) { $ico } else { $iconSpec }
-$sc.Description = "FastView 极速看图（Rust 原生 GPU 加速）"
+$sc.Description = "FastView 极速浏览（Rust 原生 GPU 全能查看器）"
 $sc.Save()
 
 Write-Output ">>> 4. 通知 Windows 资源管理器立即刷新图标缓存 (SHChangeNotify)..."

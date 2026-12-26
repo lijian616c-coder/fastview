@@ -35,7 +35,9 @@ foreach ($ext in $videoExts) {
     Remove-Item -Path "$classes\SystemFileAssociations\$ext\shell\FastViewOpen" -Recurse -Force
 }
 
-$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速看图.lnk"
-if (Test-Path $startMenu) { Remove-Item $startMenu -Force }
+foreach ($lnkName in @("FastView 极速浏览.lnk", "FastView 极速看图.lnk")) {
+    $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$lnkName"
+    if (Test-Path $startMenu) { Remove-Item $startMenu -Force }
+}
 
 Write-Output "✅ 已彻底清理 FastView 的所有系统关联与快捷方式。"

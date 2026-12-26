@@ -2,11 +2,11 @@
   <img src="assets/logo_512.png" width="128" height="128" alt="FastView Logo" />
 </p>
 
-<h1 align="center">FastView 极速看图</h1>
+<h1 align="center">FastView 极速浏览</h1>
 
 <p align="center">
-  <strong>纯 Rust + GPU 硬件加速的极速纯净 Windows 原生看图 · 视频 · PDF · CAD 全能浏览工具</strong><br/>
-  零后台驻留 · 零内核驱动 · 零联网广告 · 秒开图片 / MP4 / MPEG / MKV / PDF / DWG / DXF
+  <strong>纯 Rust + GPU 硬件加速的极速纯净 Windows 原生全能查看器</strong><br/>
+  零后台驻留 · 零内核驱动 · 零联网广告 · 一站式秒开图片 / 视频 / PDF / CAD
 </p>
 
 <p align="center">
@@ -26,11 +26,11 @@
 
 ## 为什么做 FastView？
 
-传统的国产免费看图软件虽然打开快，但往往捆绑“安全中心”与多个常驻内核过滤驱动，不仅广告弹窗不断，还可能引发严重的内核句柄/内存泄漏；而许多跨平台 Electron 看图器又启动太慢。
+传统的国产免费看图、视频与 CAD 看图软件往往捆绑“安全中心”与多个常驻内核过滤驱动，不仅广告弹窗不断，还可能引发严重的内核句柄与内存泄漏；而许多跨平台 Electron 工具又启动太慢。
 
-**FastView** 用纯 Rust 从零打造，保留最顺手的极速看图体验，同时把体积、内存和纯净度做到极致：
+**FastView 极速浏览** 用纯 Rust 从零打造，一站式覆盖日常最高频的**全格式图片、全格式视频、PDF 文档与 2D CAD 图纸**浏览需求，同时把启动速度、内存占用与系统纯净度做到极致：
 
-- **毫秒级秒开**：原生单文件 `.exe`（约 **8 MB**），无 Electron / WebView，热启动窗口弹出仅 **~30–60 ms**；关闭窗口即完全退出，后台零残留。
+- **毫秒级秒开与零后台驻留**：原生独立 `.exe`（无 Electron / WebView），热启动窗口弹出仅 **~30–60 ms**；关闭窗口即完全退出，后台进程与驱动零残留。
 - **丝滑无感切图**：内置 SIMD 极速 JPEG 解码（`zune-jpeg`），后台 4 线程**高优先级异步预加载前后各 4 张图片** + 智能 LRU 内存缓存（自动作废过期队列，狂按方向键绝不堆积卡死）。
 - **GPU 硬件加速画质**：OpenGL 纹理直渲染 + Mipmap 抗锯齿缩小 + GPU Mesh **0 毫秒零拷贝实时旋转/翻转**。
 - **全格式图片 + 全格式视频 + PDF 多页 + 2D CAD (DWG/DXF) 四合一**：
@@ -58,7 +58,7 @@
 - 注册打开方式与右键菜单：[register-default-viewer.ps1](register-default-viewer.ps1)
 - 一键彻底清除所有关联：[unregister-default-viewer.ps1](unregister-default-viewer.ps1)
 
-注册后，可在 **Windows 设置 → 应用 → 默认应用 → 搜索“FastView 极速看图”** 将常用图片格式设为默认双击打开。
+注册后，可在 **Windows 设置 → 应用 → 默认应用 → 搜索“FastView 极速浏览”** 按需将常用图片、视频、PDF 或 CAD 格式设为默认双击打开。
 
 ---
 
