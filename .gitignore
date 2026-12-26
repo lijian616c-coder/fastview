@@ -2,8 +2,9 @@
 /target/
 *.pdb
 
-# Local compiled binary (distributed via GitHub Releases instead of git history)
+# Local compiled binary & runtime DLLs (distributed via GitHub Releases instead of git history)
 /fastview.exe
+/*.dll
 
 # Machine-specific Cargo linker config (avoid leaking local paths)
 /.cargo/config.toml

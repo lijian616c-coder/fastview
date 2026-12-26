@@ -8,6 +8,8 @@ use crate::pdf::{
     PdfPageEntry, PdfRenderedPage, PDF_BASE_RENDER_DIM,
 };
 use crate::scanner::{strip_unc_prefix, ImageList};
+use crate::video::{self, format_duration, VideoEngine};
+use crate::video_view::{self, VideoOverlayEvent};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Mesh, PointerButton,
     Pos2, Rect, RichText, Sense, Stroke, TextureFilter, TextureHandle, TextureOptions, Vec2,
@@ -119,7 +121,14 @@ pub struct FastViewApp {
     cad_engine: CadEngine,
     cad: Option<CadSession>,
 
-    // PDF / CAD 整份文档移入回收站前的二次确认弹窗
+    // 视频播放状态 (libmpv 全格式硬解)
+    video: Option<VideoEngine>,
+    pending_video: Option<(PathBuf, Vec<PathBuf>, usize)>,
+    pending_video_copy: bool,
+    pending_video_close: bool,
+    pending_video_delete: Option<(PathBuf, Vec<PathBuf>, usize)>,
+
+    // PDF / CAD / 视频整份文件移入回收站前的二次确认弹窗
     confirm_delete_doc: bool,
 
     // 共享错误与视图变换（全部在 GPU 端实时生效，零 CPU 拷贝）
@@ -169,6 +178,11 @@ impl FastViewApp {
             page_jump_focus: false,
             cad_engine,
             cad: None,
+            video: None,
+            pending_video: None,
+            pending_video_copy: false,
+            pending_video_close: false,
+            pending_video_delete: None,
             confirm_delete_doc: false,
             last_error: None,
             fit_mode: FitMode::FitWindow,
@@ -201,6 +215,10 @@ impl FastViewApp {
         self.cad.is_some()
     }
 
+    fn is_video_mode(&self) -> bool {
+        self.video.is_some() || self.pending_video.is_some()
+    }
+
     fn has_active_content(&self) -> bool {
         self.active.is_some()
             || self
@@ -209,10 +227,15 @@ impl FastViewApp {
                 .and_then(|s| s.active_page.as_ref())
                 .is_some()
             || self.cad.as_ref().and_then(|s| s.view.as_ref()).is_some()
+            || self.video.as_ref().map(|v| v.has_frame).unwrap_or(false)
     }
 
     fn current_file_path(&self) -> Option<&PathBuf> {
-        if let Some(session) = &self.cad {
+        if let Some(v) = &self.video {
+            Some(&v.path)
+        } else if let Some((p, _, _)) = &self.pending_video {
+            Some(p)
+        } else if let Some(session) = &self.cad {
             Some(&session.path)
         } else if let Some(session) = &self.pdf {
             Some(&session.path)
@@ -222,7 +245,11 @@ impl FastViewApp {
     }
 
     fn item_count(&self) -> usize {
-        if let Some(session) = &self.cad {
+        if let Some(v) = &self.video {
+            v.siblings.len()
+        } else if let Some((_, sibs, _)) = &self.pending_video {
+            sibs.len()
+        } else if let Some(session) = &self.cad {
             session.siblings.len()
         } else if let Some(session) = &self.pdf {
             session.info.as_ref().map(|i| i.page_count as usize).unwrap_or(0)
@@ -253,12 +280,59 @@ impl FastViewApp {
         self.confirm_delete_doc = false;
     }
 
+    fn schedule_close_video(&mut self) {
+        self.pending_video = None;
+        self.pending_video_copy = false;
+        if self.video.is_some() {
+            self.pending_video_close = true;
+        }
+        self.confirm_delete_doc = false;
+    }
+
+    fn close_video_now(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.pending_video = None;
+        self.pending_video_copy = false;
+        self.pending_video_close = false;
+        if let Some(mut v) = self.video.take() {
+            v.shutdown(gl);
+        }
+        self.confirm_delete_doc = false;
+    }
+
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let clean = strip_unc_prefix(canonical);
 
-        if clean.is_file() && cad::is_cad(&clean) {
-            // 切换到 CAD 2D 矢量模式，释放图片与 PDF 缓存
+        if clean.is_file() && video::is_video(&clean) {
+            // 切换到视频播放模式，释放图片、PDF 与 CAD 缓存
+            self.close_pdf();
+            self.close_cad();
+            self.list = ImageList::default();
+            self.active = None;
+            self.thumb_textures.clear();
+            self.cache.clear_all();
+            self.show_thumbs = false;
+            self.fit_mode = FitMode::FitWindow;
+            self.pan = Vec2::ZERO;
+            self.rotation_steps = 0;
+            self.flip_h = false;
+            self.flip_v = false;
+            self.last_error = None;
+            self.pending_video_close = false;
+            let (siblings, idx) = video::scan_video_siblings(&clean);
+            self.pending_video = Some((clean.clone(), siblings, idx));
+            let name = clean
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Video");
+            ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                "{} [加载视频中...] - FastView",
+                name
+            )));
+            ctx.request_repaint();
+        } else if clean.is_file() && cad::is_cad(&clean) {
+            // 切换到 CAD 2D 矢量模式，释放图片、PDF 与视频资源
+            self.schedule_close_video();
             self.close_pdf();
             self.list = ImageList::default();
             self.active = None;
@@ -266,7 +340,8 @@ impl FastViewApp {
             self.cache.clear_all();
             self.open_cad(ctx, &clean, None);
         } else if clean.is_file() && pdf::is_pdf(&clean) {
-            // 切换到 PDF 多页模式，释放图片与 CAD 缓存
+            // 切换到 PDF 多页模式，释放图片、CAD 与视频资源
+            self.schedule_close_video();
             self.close_cad();
             self.list = ImageList::default();
             self.active = None;
@@ -274,7 +349,8 @@ impl FastViewApp {
             self.cache.clear_all();
             self.open_pdf(ctx, &clean, None, None);
         } else {
-            // 切换到普通图片模式，释放 PDF 与 CAD 文档缓存
+            // 切换到普通图片模式，释放 PDF、CAD 与视频资源
+            self.schedule_close_video();
             self.close_pdf();
             self.close_cad();
             self.list = ImageList::open(&clean);
@@ -362,10 +438,11 @@ impl FastViewApp {
     fn open_file_dialog(&mut self, ctx: &egui::Context) {
         let mut dialog = rfd::FileDialog::new()
             .add_filter(
-                "图片 / PDF / CAD 图纸",
+                "全部支持格式 (图片 / 视频 / PDF / CAD)",
                 &[
                     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
-                    "svg", "tga", "qoi", "hdr", "pdf", "dwg", "dxf",
+                    "svg", "tga", "qoi", "hdr", "pdf", "dwg", "dxf", "mp4", "m4v", "mpg", "mpeg",
+                    "mkv", "mov", "avi", "wmv", "flv", "webm", "ts", "mts", "m2ts", "rmvb", "3gp",
                 ],
             )
             .add_filter(
@@ -374,6 +451,10 @@ impl FastViewApp {
                     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
                     "svg", "tga", "qoi", "hdr",
                 ],
+            )
+            .add_filter(
+                "视频文件 (MP4 / MPEG / MKV / MOV / AVI 等)",
+                video::VIDEO_EXTENSIONS,
             )
             .add_filter("PDF 文档", &["pdf"])
             .add_filter("CAD 2D 图纸 (DWG / DXF)", &["dwg", "dxf"]);
@@ -547,6 +628,25 @@ impl FastViewApp {
     }
 
     fn step_item(&mut self, ctx: &egui::Context, delta: isize) {
+        if let Some(v) = &self.video {
+            let n = v.siblings.len();
+            if n <= 1 {
+                self.set_toast("当前目录仅此 1 个视频");
+                return;
+            }
+            let next_idx = (v.sibling_index as isize + delta).rem_euclid(n as isize) as usize;
+            let next_path = v.siblings[next_idx].clone();
+            let siblings = v.siblings.clone();
+            self.fit_mode = FitMode::FitWindow;
+            self.pan = Vec2::ZERO;
+            self.rotation_steps = 0;
+            self.flip_h = false;
+            self.flip_v = false;
+            self.pending_video = Some((next_path, siblings, next_idx));
+            ctx.request_repaint();
+            return;
+        }
+
         if let Some(session) = &self.cad {
             let n = session.siblings.len();
             if n <= 1 {
@@ -604,6 +704,17 @@ impl FastViewApp {
     }
 
     fn active_texture_and_logical_size(&self) -> Option<(egui::TextureId, Vec2)> {
+        if let Some(v) = &self.video {
+            let (tex_id, sz) = v.texture_and_size()?;
+            let raw = Vec2::new(sz[0], sz[1]);
+            let eff = if self.rotation_steps % 2 == 1 {
+                Vec2::new(raw.y, raw.x)
+            } else {
+                raw
+            };
+            return Some((tex_id, eff));
+        }
+
         if let Some(session) = &self.pdf {
             let act = session.active_page.as_ref()?;
             let raw = Vec2::new(act.page.logical_w, act.page.logical_h);
@@ -641,9 +752,9 @@ impl FastViewApp {
         let avail_w = (canvas_size.x - margin).max(32.0);
         let avail_h = (canvas_size.y - margin).max(32.0);
         let fit = (avail_w / img_sz.x).min(avail_h / img_sz.y);
-        if self.is_pdf_mode() {
-            // PDF 为矢量文档，允许平滑放大铺满窗口（放大后自动高清重渲）
-            fit.clamp(0.05, 4.0)
+        if self.is_pdf_mode() || self.is_video_mode() {
+            // PDF 矢量文档与视频画面允许等比放大铺满窗口
+            fit.clamp(0.05, 8.0)
         } else {
             // 经典看图王体验：小图默认按 1:1 清晰显示，大图自动缩小适应窗口
             fit.min(1.0).max(0.01)
@@ -802,8 +913,8 @@ impl FastViewApp {
     }
 
     fn delete_current_to_trash(&mut self, ctx: &egui::Context) {
-        if self.pdf.is_some() || self.cad.is_some() {
-            // PDF / CAD 整份文档删除前二次确认，防误触
+        if self.pdf.is_some() || self.cad.is_some() || self.video.is_some() {
+            // PDF / CAD / 视频删除前二次确认，防误触
             self.confirm_delete_doc = true;
             return;
         }
@@ -827,6 +938,14 @@ impl FastViewApp {
     }
 
     fn execute_delete_doc(&mut self, ctx: &egui::Context) {
+        if let Some(v) = &self.video {
+            // 先调度关闭 libmpv 释放视频文件句柄，再移入回收站
+            self.pending_video_delete = Some((v.path.clone(), v.siblings.clone(), v.sibling_index));
+            self.confirm_delete_doc = false;
+            ctx.request_repaint();
+            return;
+        }
+
         if let Some(session) = &self.cad {
             let path = session.path.clone();
             let mut siblings = session.siblings.clone();
@@ -961,36 +1080,98 @@ impl FastViewApp {
             self.step_item(ctx, 1);
         }
 
-        // 3. 键盘快捷键（经典看图王手感 + PDF 快捷翻页/跳页/适宽）
+        // 3. 键盘快捷键（图片 / PDF / CAD / 视频全模式自适应）
+        let is_video = self.is_video_mode();
         let mut actions: Vec<&'static str> = Vec::new();
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
             if i.key_pressed(Key::Escape) {
                 actions.push("esc");
             }
-            if i.key_pressed(Key::ArrowRight)
-                || i.key_pressed(Key::D)
-                || i.key_pressed(Key::PageDown)
-            {
-                if ctrl && i.key_pressed(Key::ArrowRight) {
-                    actions.push("rot_cw");
-                } else {
+            if is_video {
+                if i.key_pressed(Key::ArrowRight) {
+                    if ctrl {
+                        actions.push("rot_cw");
+                    } else if shift {
+                        actions.push("vid_seek_fwd_big");
+                    } else {
+                        actions.push("vid_seek_fwd");
+                    }
+                }
+                if i.key_pressed(Key::ArrowLeft) {
+                    if ctrl {
+                        actions.push("rot_ccw");
+                    } else if shift {
+                        actions.push("vid_seek_back_big");
+                    } else {
+                        actions.push("vid_seek_back");
+                    }
+                }
+                if i.key_pressed(Key::PageDown) {
                     actions.push("next");
                 }
-            }
-            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::A) || i.key_pressed(Key::PageUp)
-            {
-                if ctrl && i.key_pressed(Key::ArrowLeft) {
-                    actions.push("rot_ccw");
-                } else {
+                if i.key_pressed(Key::PageUp) {
                     actions.push("prev");
                 }
-            }
-            if i.key_pressed(Key::ArrowDown) {
-                actions.push("scroll_down");
-            }
-            if i.key_pressed(Key::ArrowUp) {
-                actions.push("scroll_up");
+                if i.key_pressed(Key::ArrowUp) {
+                    actions.push("vid_vol_up");
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    actions.push("vid_vol_down");
+                }
+                if i.key_pressed(Key::M) {
+                    actions.push("vid_mute");
+                }
+                if i.key_pressed(Key::Period) {
+                    actions.push("vid_frame_fwd");
+                }
+                if i.key_pressed(Key::Comma) {
+                    actions.push("vid_frame_back");
+                }
+                if i.key_pressed(Key::OpenBracket) {
+                    actions.push("vid_speed_down");
+                }
+                if i.key_pressed(Key::CloseBracket) {
+                    actions.push("vid_speed_up");
+                }
+                if i.key_pressed(Key::Backslash) {
+                    actions.push("vid_speed_reset");
+                }
+                if i.key_pressed(Key::S) {
+                    actions.push("vid_sub");
+                }
+                if i.key_pressed(Key::A) {
+                    actions.push("vid_audio");
+                }
+            } else {
+                if i.key_pressed(Key::ArrowRight)
+                    || i.key_pressed(Key::D)
+                    || i.key_pressed(Key::PageDown)
+                {
+                    if ctrl && i.key_pressed(Key::ArrowRight) {
+                        actions.push("rot_cw");
+                    } else {
+                        actions.push("next");
+                    }
+                }
+                if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::A) || i.key_pressed(Key::PageUp)
+                {
+                    if ctrl && i.key_pressed(Key::ArrowLeft) {
+                        actions.push("rot_ccw");
+                    } else {
+                        actions.push("prev");
+                    }
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    actions.push("scroll_down");
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    actions.push("scroll_up");
+                }
+                if i.key_pressed(Key::M) {
+                    actions.push("cad_measure");
+                }
             }
             if i.key_pressed(Key::Home) {
                 actions.push("first");
@@ -1009,9 +1190,6 @@ impl FastViewApp {
             }
             if i.key_pressed(Key::L) {
                 actions.push("rot_ccw");
-            }
-            if i.key_pressed(Key::M) {
-                actions.push("cad_measure");
             }
             if i.key_pressed(Key::H) {
                 actions.push("flip_h");
@@ -1210,8 +1388,101 @@ impl FastViewApp {
                         self.set_toast(format!("背景切换: {}", self.bg_mode.label()));
                     }
                 }
+                "vid_seek_fwd" => {
+                    if let Some(v) = &mut self.video {
+                        v.seek_relative(5.0);
+                        self.set_toast("快进 +5 秒");
+                    }
+                }
+                "vid_seek_back" => {
+                    if let Some(v) = &mut self.video {
+                        v.seek_relative(-5.0);
+                        self.set_toast("快退 -5 秒");
+                    }
+                }
+                "vid_seek_fwd_big" => {
+                    if let Some(v) = &mut self.video {
+                        v.seek_relative(30.0);
+                        self.set_toast("快进 +30 秒");
+                    }
+                }
+                "vid_seek_back_big" => {
+                    if let Some(v) = &mut self.video {
+                        v.seek_relative(-30.0);
+                        self.set_toast("快退 -30 秒");
+                    }
+                }
+                "vid_vol_up" => {
+                    if let Some(v) = &mut self.video {
+                        let nv = (v.volume + 5.0).min(150.0);
+                        v.set_volume(nv);
+                        self.set_toast(format!("音量: {:.0}%", nv));
+                    }
+                }
+                "vid_vol_down" => {
+                    if let Some(v) = &mut self.video {
+                        let nv = (v.volume - 5.0).max(0.0);
+                        v.set_volume(nv);
+                        self.set_toast(format!("音量: {:.0}%", nv));
+                    }
+                }
+                "vid_mute" => {
+                    if let Some(v) = &mut self.video {
+                        let nm = !v.muted;
+                        v.set_muted(nm);
+                        self.set_toast(if nm { "已静音" } else { "取消静音" });
+                    }
+                }
+                "vid_frame_fwd" => {
+                    if let Some(v) = &mut self.video {
+                        v.frame_step(true);
+                        self.set_toast("下一帧");
+                    }
+                }
+                "vid_frame_back" => {
+                    if let Some(v) = &mut self.video {
+                        v.frame_step(false);
+                        self.set_toast("上一帧");
+                    }
+                }
+                "vid_speed_up" => {
+                    if let Some(v) = &mut self.video {
+                        let ns = (v.speed + 0.25).min(4.0);
+                        v.set_speed(ns);
+                        self.set_toast(format!("倍速: {:.2}x", ns));
+                    }
+                }
+                "vid_speed_down" => {
+                    if let Some(v) = &mut self.video {
+                        let ns = (v.speed - 0.25).max(0.25);
+                        v.set_speed(ns);
+                        self.set_toast(format!("倍速: {:.2}x", ns));
+                    }
+                }
+                "vid_speed_reset" => {
+                    if let Some(v) = &mut self.video {
+                        v.set_speed(1.0);
+                        self.set_toast("倍速: 1.0x");
+                    }
+                }
+                "vid_sub" => {
+                    if let Some(v) = &mut self.video {
+                        let msg = v.cycle_sub_track();
+                        self.set_toast(msg);
+                    }
+                }
+                "vid_audio" => {
+                    if let Some(v) = &mut self.video {
+                        let msg = v.cycle_audio_track();
+                        self.set_toast(msg);
+                    }
+                }
                 "space" => {
-                    if self.is_cad_mode() {
+                    if let Some(v) = &mut self.video {
+                        v.toggle_pause();
+                        let paused = v.paused;
+                        self.set_toast(if paused { "已暂停" } else { "继续播放" });
+                    } else if self.is_cad_mode() {
                         if let Some(cad_s) = &mut self.cad {
                             cad_s.fit_to_rect(canvas_rect);
                             self.set_toast("适应全图 (Zoom Extents)");
@@ -1262,7 +1533,11 @@ impl FastViewApp {
                 "delete" => self.delete_current_to_trash(ctx),
                 "explorer" => self.reveal_in_explorer(),
                 "reload" => {
-                    if let Some(session) = &self.cad {
+                    if let Some(v) = &mut self.video {
+                        let p = v.path.clone();
+                        v.load_file(&p);
+                        self.set_toast("已重新加载视频");
+                    } else if let Some(session) = &self.cad {
                         let path = session.path.clone();
                         self.open_cad(ctx, &path, None);
                         self.set_toast("已重新加载 CAD 图纸");
@@ -1281,7 +1556,10 @@ impl FastViewApp {
                     }
                 }
                 "copy" => {
-                    if !self.is_cad_mode() {
+                    if self.is_video_mode() {
+                        self.pending_video_copy = true;
+                        ctx.request_repaint();
+                    } else if !self.is_cad_mode() {
                         self.copy_to_clipboard();
                     }
                 }
@@ -1375,6 +1653,8 @@ impl FastViewApp {
         let resp = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
         let has_content = self.has_active_content();
 
+        let is_video = self.is_video_mode();
+
         // 处理拖拽平移
         if resp.dragged_by(PointerButton::Primary) && has_content {
             self.pan += resp.drag_delta();
@@ -1383,13 +1663,21 @@ impl FastViewApp {
             }
         }
 
-        // 双击画布：切换 1:1 原图 / 适应窗口
-        if resp.double_clicked_by(PointerButton::Primary) && has_content {
+        // 视频模式：单击播放/暂停，双击切换全屏；图片/PDF：双击切换 1:1 / 适应窗口
+        if is_video {
+            if resp.double_clicked_by(PointerButton::Primary) {
+                self.toggle_fullscreen(ctx);
+            } else if resp.clicked_by(PointerButton::Primary) {
+                if let Some(v) = &mut self.video {
+                    v.toggle_pause();
+                }
+            }
+        } else if resp.double_clicked_by(PointerButton::Primary) && has_content {
             let anchor = resp.interact_pointer_pos().unwrap_or(canvas_rect.center());
             self.toggle_100_or_fit(anchor, canvas_rect);
         }
 
-        // 滚轮缩放 / 翻页 / Shift+滚轮垂直滚动（仅当鼠标在画布上时生效）
+        // 滚轮：视频模式默认调节音量 (Ctrl+滚轮缩放画面)；图片/PDF 保持缩放或翻页
         if resp.hovered() {
             let (scroll_y, ctrl, shift, pointer_pos) = ctx.input(|i| {
                 (
@@ -1400,7 +1688,18 @@ impl FastViewApp {
                 )
             });
             if scroll_y.abs() > 0.1 {
-                if shift && has_content {
+                if is_video {
+                    if ctrl && has_content {
+                        let factor = (1.0022_f32).powf(scroll_y).clamp(0.7, 1.45);
+                        let anchor = pointer_pos.unwrap_or(canvas_rect.center());
+                        self.zoom_at(self.zoom * factor, anchor, canvas_rect);
+                    } else if let Some(v) = &mut self.video {
+                        let step = if scroll_y > 0.0 { 5.0 } else { -5.0 };
+                        let nv = (v.volume + step).clamp(0.0, 150.0);
+                        v.set_volume(nv);
+                        self.set_toast(format!("音量: {:.0}%", nv));
+                    }
+                } else if shift && has_content {
                     self.scroll_vertical(ctx, canvas_rect, scroll_y * 1.4);
                 } else {
                     let do_zoom = match self.wheel_mode {
@@ -1425,11 +1724,75 @@ impl FastViewApp {
         // 右键上下文菜单
         let is_pdf = self.is_pdf_mode();
         resp.context_menu(|ui| {
-            if ui.button("打开图片 / PDF... (Ctrl+O)").clicked() {
+            if ui.button("打开图片 / 视频 / PDF / CAD... (Ctrl+O)").clicked() {
                 self.open_file_dialog(ctx);
                 ui.close_menu();
             }
-            if has_content {
+            if is_video {
+                let mut video_toast: Option<String> = None;
+                if let Some(v) = &mut self.video {
+                    ui.separator();
+                    let pp = if v.paused { "▶ 继续播放 (Space)" } else { "⏸ 暂停播放 (Space)" };
+                    if ui.button(pp).clicked() {
+                        v.toggle_pause();
+                        ui.close_menu();
+                    }
+                    if ui.button("快退 5 秒 (←)").clicked() {
+                        v.seek_relative(-5.0);
+                        ui.close_menu();
+                    }
+                    if ui.button("快进 5 秒 (→)").clicked() {
+                        v.seek_relative(5.0);
+                        ui.close_menu();
+                    }
+                    if ui.button("单视频循环切换").clicked() {
+                        v.toggle_loop();
+                        ui.close_menu();
+                    }
+                    if ui.button("切换字幕轨 (S)").clicked() {
+                        video_toast = Some(v.cycle_sub_track());
+                        ui.close_menu();
+                    }
+                    if ui.button("切换音轨 (A)").clicked() {
+                        video_toast = Some(v.cycle_audio_track());
+                        ui.close_menu();
+                    }
+                }
+                if let Some(msg) = video_toast {
+                    self.set_toast(msg);
+                }
+                ui.separator();
+                if ui.button("↻ 顺时针旋转 90° (R)").clicked() {
+                    self.rotation_steps = (self.rotation_steps + 1) % 4;
+                    ui.close_menu();
+                }
+                if ui.button("适应窗口 (0)").clicked() {
+                    self.set_fit_window();
+                    ui.close_menu();
+                }
+                if ui.button("复制当前帧到剪贴板 (Ctrl+C)").clicked() {
+                    self.pending_video_copy = true;
+                    ui.close_menu();
+                }
+                if ui.button("视频与解码信息 (I)").clicked() {
+                    self.show_info = !self.show_info;
+                    ui.close_menu();
+                }
+                if ui.button("在资源管理器中定位 (E)").clicked() {
+                    self.reveal_in_explorer();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .button(
+                        RichText::new("移入回收站 (Del)").color(Color32::from_rgb(245, 110, 110)),
+                    )
+                    .clicked()
+                {
+                    self.delete_current_to_trash(ctx);
+                    ui.close_menu();
+                }
+            } else if has_content {
                 ui.separator();
                 if is_pdf {
                     if ui.button("跳转到指定页... (G)").clicked() {
@@ -1571,7 +1934,9 @@ impl FastViewApp {
                 );
             }
         } else if let Some(err) = &self.last_error {
-            let heading = if self.is_pdf_mode() {
+            let heading = if self.is_video_mode() {
+                "无法播放视频"
+            } else if self.is_pdf_mode() {
                 "无法打开 PDF 文档"
             } else {
                 "无法显示图片"
@@ -1582,6 +1947,14 @@ impl FastViewApp {
                 format!("{}\n{}", heading, err),
                 FontId::proportional(16.0),
                 Color32::from_rgb(240, 120, 120),
+            );
+        } else if self.is_video_mode() {
+            ui.painter().text(
+                canvas_rect.center(),
+                Align2::CENTER_CENTER,
+                "正在初始化 libmpv 视频解码器...",
+                FontId::proportional(16.0),
+                Color32::from_rgb(170, 175, 185),
             );
         } else if self.pdf_password.is_some() {
             // 密码弹窗正在显示时保持干净背景
@@ -1624,27 +1997,27 @@ impl FastViewApp {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("把任意图片、PDF、CAD (DWG/DXF) 或文件夹拖到这里，或点击打开")
+                        RichText::new("把图片、视频、PDF、CAD (DWG/DXF) 或文件夹拖到这里")
                             .size(14.0)
                             .color(Color32::from_rgb(155, 162, 176)),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "支持 JPG / PNG / WebP / GIF / SVG / PDF(多页) / CAD 2D (DWG · DXF)",
+                            "支持全格式图片 · MP4/MPEG/MKV/MOV/AVI 视频 · PDF · CAD 2D (DWG/DXF)",
                         )
                         .size(12.0)
                         .color(Color32::from_rgb(115, 122, 136)),
                     );
                     ui.add_space(22.0);
                     let btn = egui::Button::new(
-                        RichText::new("打开图片 / PDF / CAD (Ctrl+O)")
-                            .size(15.0)
+                        RichText::new("打开图片 / 视频 / PDF / CAD (Ctrl+O)")
+                            .size(14.5)
                             .color(Color32::WHITE),
                     )
                     .fill(Color32::from_rgb(48, 120, 240))
                     .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(240.0, 40.0));
+                    .min_size(Vec2::new(268.0, 40.0));
                     if ui.add(btn).clicked() {
                         open_clicked = true;
                     }
@@ -1671,11 +2044,17 @@ impl FastViewApp {
             .as_ref()
             .map(|c| c.show_layers || c.measure_mode)
             .unwrap_or(false);
+        let vid_keep_hud = self
+            .video
+            .as_ref()
+            .map(|v| v.paused || v.eof_reached)
+            .unwrap_or(false);
         let hud_visible = !has_content
             || self.show_info
             || self.show_thumbs
             || self.page_jump_open
             || cad_keep_hud
+            || vid_keep_hud
             || self.last_mouse_move.elapsed() < Duration::from_millis(2400);
 
         if hud_visible && has_content {
@@ -1685,16 +2064,61 @@ impl FastViewApp {
                 && !self.show_thumbs
                 && !self.page_jump_open
                 && !cad_keep_hud
+                && !vid_keep_hud
             {
                 ctx.request_repaint_after(rem);
             }
         }
 
         // 1. 顶部极细半透明信息栏
-        let has_top_target = self.cad.is_some() || self.pdf.is_some() || !self.list.is_empty();
+        let has_top_target =
+            self.video.is_some() || self.cad.is_some() || self.pdf.is_some() || !self.list.is_empty();
         if hud_visible && has_top_target {
             let (badge, badge_col, counter_text, cur_name, meta_text) =
-                if let Some(session) = &self.cad {
+                if let Some(v) = &self.video {
+                    let name = v
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Video")
+                        .to_string();
+                    let counter = if v.siblings.len() > 1 {
+                        format!("{}/{}", v.sibling_index + 1, v.siblings.len())
+                    } else {
+                        String::new()
+                    };
+                    let m = &v.meta;
+                    let mut parts = Vec::new();
+                    if m.width > 0 && m.height > 0 {
+                        parts.push(format!("{}×{}", m.width, m.height));
+                    }
+                    if !m.video_format.is_empty() {
+                        parts.push(m.video_format.clone());
+                    } else if !m.video_codec.is_empty() {
+                        parts.push(m.video_codec.clone());
+                    }
+                    if m.fps > 0.1 {
+                        parts.push(format!("{:.1} fps", m.fps));
+                    }
+                    if !m.hwdec_current.is_empty() && m.hwdec_current != "软件解码" {
+                        parts.push(format!("硬解:{}", m.hwdec_current));
+                    }
+                    parts.push(format_bytes(m.file_size));
+                    if v.duration > 0.0 {
+                        parts.push(format!(
+                            "{}/{}",
+                            format_duration(v.time_pos),
+                            format_duration(v.duration)
+                        ));
+                    }
+                    (
+                        Some("VIDEO"),
+                        Color32::from_rgb(124, 77, 255),
+                        counter,
+                        name,
+                        parts.join(" · "),
+                    )
+                } else if let Some(session) = &self.cad {
                     let name = session
                         .path
                         .file_name()
@@ -1920,8 +2344,39 @@ impl FastViewApp {
             }
         }
 
-        // 3. 底部悬浮工具胶囊（CAD 模式采用专属矢量工具栏）
-        if hud_visible && has_content && self.is_cad_mode() {
+        // 3. 底部悬浮工具胶囊（视频 / CAD 均提供专属专业控制栏）
+        if hud_visible && self.video.is_some() {
+            let show_info = self.show_info;
+            let zoom = self.zoom;
+            let ev = if let Some(v) = &mut self.video {
+                video_view::draw_video_toolbar(v, ctx, canvas_rect, show_info, zoom)
+            } else {
+                VideoOverlayEvent::None
+            };
+            match ev {
+                VideoOverlayEvent::None => {}
+                VideoOverlayEvent::StepVideo(d) => self.step_item(ctx, d),
+                VideoOverlayEvent::ToggleFullscreen => self.toggle_fullscreen(ctx),
+                VideoOverlayEvent::ToggleInfo => self.show_info = !self.show_info,
+                VideoOverlayEvent::CopyFrame => {
+                    self.pending_video_copy = true;
+                    ctx.request_repaint();
+                }
+                VideoOverlayEvent::OpenDialog => self.open_file_dialog(ctx),
+                VideoOverlayEvent::RevealExplorer => self.reveal_in_explorer(),
+                VideoOverlayEvent::RequestDelete => self.delete_current_to_trash(ctx),
+                VideoOverlayEvent::RotateCw => {
+                    self.rotation_steps = (self.rotation_steps + 1) % 4;
+                    self.set_toast(format!("顺时针旋转 {}°", self.rotation_steps as u16 * 90));
+                }
+                VideoOverlayEvent::RotateCcw => {
+                    self.rotation_steps = (self.rotation_steps + 3) % 4;
+                    self.set_toast(format!("逆时针旋转 {}°", self.rotation_steps as u16 * 90));
+                }
+                VideoOverlayEvent::ResetView => self.set_fit_window(),
+                VideoOverlayEvent::Toast(m) => self.set_toast(m),
+            }
+        } else if hud_visible && has_content && self.is_cad_mode() {
             let mut cmd_prev = false;
             let mut cmd_next = false;
             let mut cmd_open = false;
@@ -2290,9 +2745,11 @@ impl FastViewApp {
             }
         }
 
-        // 5. 右侧半透明 EXIF / PDF / CAD 详情面板（I 键开关）
+        // 5. 右侧半透明 EXIF / PDF / CAD / 视频详情面板（I 键开关）
         if self.show_info {
-            if let Some(cad_s) = &self.cad {
+            if let Some(v) = &self.video {
+                video_view::draw_video_info_panel(v, ctx, canvas_rect);
+            } else if let Some(cad_s) = &self.cad {
                 cad_view::draw_cad_info_panel(cad_s, ctx, canvas_rect);
             } else if self.pdf.is_some() {
                 self.draw_pdf_info_panel(ctx, canvas_rect);
@@ -2542,7 +2999,9 @@ impl FastViewApp {
     }
 
     fn draw_delete_doc_confirm_modal(&mut self, ctx: &egui::Context) {
-        let (kind_label, path_opt) = if let Some(s) = &self.cad {
+        let (kind_label, path_opt) = if let Some(v) = &self.video {
+            ("视频文件", Some(v.path.clone()))
+        } else if let Some(s) = &self.cad {
             ("CAD 图纸", Some(s.path.clone()))
         } else if let Some(s) = &self.pdf {
             ("PDF 文档", Some(s.path.clone()))
@@ -3103,14 +3562,123 @@ impl FastViewApp {
 }
 
 impl eframe::App for FastViewApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.close_video_now(gl);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.cache.bind_context(ctx);
         self.pdf_engine.bind_context(ctx);
         self.cad_engine.bind_context(ctx);
 
+        // 0A. 处理延迟关闭视频（保证在 OpenGL 上下文激活时释放 FBO 与 libmpv）
+        if self.pending_video_close {
+            let gl = frame.gl().cloned();
+            self.close_video_now(gl.as_deref());
+        }
+
+        // 0B. 处理视频安全移入回收站（先彻底销毁 libmpv 释放文件锁再删除）
+        if let Some((del_path, mut sibs, cur_idx)) = self.pending_video_delete.take() {
+            let gl = frame.gl().cloned();
+            self.close_video_now(gl.as_deref());
+            match trash::delete(&del_path) {
+                Ok(()) => {
+                    self.set_toast(format!(
+                        "已将视频移入回收站: {}",
+                        del_path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                    ));
+                    if cur_idx < sibs.len() {
+                        sibs.remove(cur_idx);
+                    }
+                    if !sibs.is_empty() {
+                        let next_idx = cur_idx.min(sibs.len() - 1);
+                        let next_path = sibs[next_idx].clone();
+                        self.pending_video = Some((next_path, sibs, next_idx));
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Title(
+                            "FastView 极速看图".to_string(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.set_toast(format!("删除失败: {}", e));
+                    self.pending_video = Some((del_path, sibs, cur_idx));
+                }
+            }
+        }
+
+        // 0C. 打开或复用 libmpv 实例播放目标视频
+        if let Some((vpath, sibs, idx)) = self.pending_video.take() {
+            let name = vpath
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Video")
+                .to_string();
+            let title = if sibs.len() > 1 {
+                format!("{} [{}/{}] - FastView", name, idx + 1, sibs.len())
+            } else {
+                format!("{} - FastView", name)
+            };
+
+            if let Some(v) = &mut self.video {
+                v.siblings = sibs;
+                v.sibling_index = idx;
+                v.load_file(&vpath);
+                self.last_error = None;
+                ctx.send_viewport_cmd(ViewportCommand::Title(title));
+            } else {
+                match VideoEngine::open(&vpath, sibs, idx, ctx, frame) {
+                    Ok(eng) => {
+                        self.video = Some(eng);
+                        self.last_error = None;
+                        ctx.send_viewport_cmd(ViewportCommand::Title(title));
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                            "{} [无法播放] - FastView",
+                            name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 0D. 驱动 libmpv 渲染当前视频帧到 GPU FBO 纹理并同步状态
+        if let Some(v) = &mut self.video {
+            v.poll_and_render(ctx, frame);
+            if let Some(err) = v.last_error.clone() {
+                self.last_error = Some(err);
+            }
+        }
+
+        // 0E. 处理视频高清截帧到剪贴板 (Ctrl+C)
+        if self.pending_video_copy {
+            self.pending_video_copy = false;
+            if let Some(v) = &self.video {
+                match v.capture_current_frame_rgba(frame) {
+                    Ok((w, h, rgba)) => match arboard::Clipboard::new() {
+                        Ok(mut cb) => {
+                            let data = arboard::ImageData {
+                                width: w as usize,
+                                height: h as usize,
+                                bytes: Cow::Borrowed(&rgba),
+                            };
+                            match cb.set_image(data) {
+                                Ok(()) => self.set_toast(format!("已复制当前视频帧 ({}×{})", w, h)),
+                                Err(e) => self.set_toast(format!("复制失败: {}", e)),
+                            }
+                        }
+                        Err(e) => self.set_toast(format!("剪贴板不可用: {}", e)),
+                    },
+                    Err(e) => self.set_toast(e),
+                }
+            }
+        }
+
         // 1A. 拉取后台异步解码完成的图片
         let completed = self.cache.poll();
-        if !completed.is_empty() && !self.is_pdf_mode() && !self.is_cad_mode() {
+        if !completed.is_empty() && !self.is_pdf_mode() && !self.is_cad_mode() && !self.is_video_mode() {
             if let Some(cur) = self.list.current().cloned() {
                 let need_apply = self.active.as_ref().map(|a| a.path != cur).unwrap_or(true);
                 if need_apply {

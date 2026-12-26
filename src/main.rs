@@ -7,6 +7,8 @@ mod decoder;
 mod exif_meta;
 mod pdf;
 mod scanner;
+mod video;
+mod video_view;
 mod viewer;
 
 use egui::IconData;

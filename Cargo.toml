@@ -1,13 +1,13 @@
 [package]
 name = "fastview"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 authors = ["lijian616c-coder"]
 license = "MIT"
-description = "Blazing-fast, pure-Rust GPU-accelerated native Windows image, PDF & CAD (DWG/DXF) viewer (zero telemetry, zero background services, zero drivers)"
+description = "Blazing-fast, pure-Rust GPU-accelerated native Windows image, PDF, CAD (DWG/DXF) & video (MP4/MPEG/MKV via libmpv) viewer"
 repository = "https://github.com/lijian616c-coder/fastview"
-keywords = ["image-viewer", "pdf-viewer", "cad-viewer", "dwg", "dxf"]
-categories = ["multimedia::images", "gui"]
+keywords = ["image-viewer", "pdf-viewer", "cad-viewer", "video-player", "mpv"]
+categories = ["multimedia::images", "multimedia::video", "gui"]
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
@@ -33,6 +33,7 @@ arboard = "3.4"
 trash = "5.2"
 rfd = "0.15"
 acadrust = "0.6.9"
+libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
