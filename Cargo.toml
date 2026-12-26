@@ -1,12 +1,12 @@
 [package]
 name = "fastview"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 authors = ["lijian616c-coder"]
 license = "MIT"
-description = "Blazing-fast, pure-Rust GPU-accelerated native Windows image & PDF viewer (zero telemetry, zero background services, zero drivers)"
+description = "Blazing-fast, pure-Rust GPU-accelerated native Windows image, PDF & CAD (DWG/DXF) viewer (zero telemetry, zero background services, zero drivers)"
 repository = "https://github.com/lijian616c-coder/fastview"
-keywords = ["image-viewer", "pdf-viewer", "windows", "gpu", "egui"]
+keywords = ["image-viewer", "pdf-viewer", "cad-viewer", "dwg", "dxf"]
 categories = ["multimedia::images", "gui"]
 
 [dependencies]
@@ -32,6 +32,7 @@ crossbeam-channel = "0.5"
 arboard = "3.4"
 trash = "5.2"
 rfd = "0.15"
+acadrust = "0.6.9"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

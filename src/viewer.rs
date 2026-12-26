@@ -1,4 +1,6 @@
 use crate::cache::{CacheEntry, ImageCache};
+use crate::cad::{self, CadEngine, CadOpenOutcome};
+use crate::cad_view::{self, CadCanvasEvent, CadSession};
 use crate::decoder::DecodedImage;
 use crate::exif_meta::format_bytes;
 use crate::pdf::{
@@ -112,7 +114,13 @@ pub struct FastViewApp {
     page_jump_open: bool,
     page_jump_input: String,
     page_jump_focus: bool,
-    confirm_delete_pdf: bool,
+
+    // CAD 2D 矢量浏览状态 (DWG / DXF)
+    cad_engine: CadEngine,
+    cad: Option<CadSession>,
+
+    // PDF / CAD 整份文档移入回收站前的二次确认弹窗
+    confirm_delete_doc: bool,
 
     // 共享错误与视图变换（全部在 GPU 端实时生效，零 CPU 拷贝）
     last_error: Option<String>,
@@ -144,6 +152,8 @@ impl FastViewApp {
         cache.bind_context(&cc.egui_ctx);
         let pdf_engine = PdfEngine::new();
         pdf_engine.bind_context(&cc.egui_ctx);
+        let cad_engine = CadEngine::new();
+        cad_engine.bind_context(&cc.egui_ctx);
 
         let mut app = Self {
             list: ImageList::default(),
@@ -157,7 +167,9 @@ impl FastViewApp {
             page_jump_open: false,
             page_jump_input: String::new(),
             page_jump_focus: false,
-            confirm_delete_pdf: false,
+            cad_engine,
+            cad: None,
+            confirm_delete_doc: false,
             last_error: None,
             fit_mode: FitMode::FitWindow,
             zoom: 1.0,
@@ -185,6 +197,10 @@ impl FastViewApp {
         self.pdf.is_some()
     }
 
+    fn is_cad_mode(&self) -> bool {
+        self.cad.is_some()
+    }
+
     fn has_active_content(&self) -> bool {
         self.active.is_some()
             || self
@@ -192,10 +208,13 @@ impl FastViewApp {
                 .as_ref()
                 .and_then(|s| s.active_page.as_ref())
                 .is_some()
+            || self.cad.as_ref().and_then(|s| s.view.as_ref()).is_some()
     }
 
     fn current_file_path(&self) -> Option<&PathBuf> {
-        if let Some(session) = &self.pdf {
+        if let Some(session) = &self.cad {
+            Some(&session.path)
+        } else if let Some(session) = &self.pdf {
             Some(&session.path)
         } else {
             self.list.current()
@@ -203,7 +222,9 @@ impl FastViewApp {
     }
 
     fn item_count(&self) -> usize {
-        if let Some(session) = &self.pdf {
+        if let Some(session) = &self.cad {
+            session.siblings.len()
+        } else if let Some(session) = &self.pdf {
             session.info.as_ref().map(|i| i.page_count as usize).unwrap_or(0)
         } else {
             self.list.len()
@@ -221,27 +242,78 @@ impl FastViewApp {
         }
         self.pdf_password = None;
         self.page_jump_open = false;
-        self.confirm_delete_pdf = false;
+        self.confirm_delete_doc = false;
+    }
+
+    fn close_cad(&mut self) {
+        if self.cad.is_some() {
+            self.cad_engine.close();
+            self.cad = None;
+        }
+        self.confirm_delete_doc = false;
     }
 
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let clean = strip_unc_prefix(canonical);
 
-        if clean.is_file() && pdf::is_pdf(&clean) {
-            // 切换到 PDF 多页模式，释放普通图片缓存避免占内存
+        if clean.is_file() && cad::is_cad(&clean) {
+            // 切换到 CAD 2D 矢量模式，释放图片与 PDF 缓存
+            self.close_pdf();
+            self.list = ImageList::default();
+            self.active = None;
+            self.thumb_textures.clear();
+            self.cache.clear_all();
+            self.open_cad(ctx, &clean, None);
+        } else if clean.is_file() && pdf::is_pdf(&clean) {
+            // 切换到 PDF 多页模式，释放图片与 CAD 缓存
+            self.close_cad();
             self.list = ImageList::default();
             self.active = None;
             self.thumb_textures.clear();
             self.cache.clear_all();
             self.open_pdf(ctx, &clean, None, None);
         } else {
-            // 切换到普通图片模式，释放 PDF 文档及缓存
+            // 切换到普通图片模式，释放 PDF 与 CAD 文档缓存
             self.close_pdf();
+            self.close_cad();
             self.list = ImageList::open(&clean);
             self.thumb_textures.clear();
             self.on_selection_changed(ctx, true);
         }
+    }
+
+    fn open_cad(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        siblings_override: Option<(Vec<PathBuf>, usize)>,
+    ) {
+        self.last_error = None;
+        self.confirm_delete_doc = false;
+        self.show_thumbs = false;
+        if self.bg_mode == BgMode::Checkerboard {
+            self.bg_mode = BgMode::Dark;
+        }
+
+        let (siblings, sibling_index) =
+            siblings_override.unwrap_or_else(|| cad::scan_cad_siblings(path));
+        let doc_id = self.cad_engine.open(path);
+        self.cad = Some(CadSession::new(
+            doc_id,
+            path.to_path_buf(),
+            siblings,
+            sibling_index,
+        ));
+
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("CAD");
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+            "{} [解析 CAD 中...] - FastView",
+            name
+        )));
     }
 
     fn open_pdf(
@@ -254,7 +326,7 @@ impl FastViewApp {
         self.last_error = None;
         self.pdf_password = None;
         self.page_jump_open = false;
-        self.confirm_delete_pdf = false;
+        self.confirm_delete_doc = false;
 
         if restore_page.is_none() {
             self.fit_mode = FitMode::FitWindow;
@@ -290,10 +362,10 @@ impl FastViewApp {
     fn open_file_dialog(&mut self, ctx: &egui::Context) {
         let mut dialog = rfd::FileDialog::new()
             .add_filter(
-                "图片与 PDF 文档",
+                "图片 / PDF / CAD 图纸",
                 &[
                     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
-                    "svg", "tga", "qoi", "hdr", "pdf",
+                    "svg", "tga", "qoi", "hdr", "pdf", "dwg", "dxf",
                 ],
             )
             .add_filter(
@@ -303,7 +375,8 @@ impl FastViewApp {
                     "svg", "tga", "qoi", "hdr",
                 ],
             )
-            .add_filter("PDF 文档", &["pdf"]);
+            .add_filter("PDF 文档", &["pdf"])
+            .add_filter("CAD 2D 图纸 (DWG / DXF)", &["dwg", "dxf"]);
 
         if let Some(dir) = self
             .current_file_path()
@@ -474,6 +547,19 @@ impl FastViewApp {
     }
 
     fn step_item(&mut self, ctx: &egui::Context, delta: isize) {
+        if let Some(session) = &self.cad {
+            let n = session.siblings.len();
+            if n <= 1 {
+                self.set_toast("当前目录仅此 1 份 CAD 图纸");
+                return;
+            }
+            let next_idx = (session.sibling_index as isize + delta).rem_euclid(n as isize) as usize;
+            let next_path = session.siblings[next_idx].clone();
+            let siblings = session.siblings.clone();
+            self.open_cad(ctx, &next_path, Some((siblings, next_idx)));
+            return;
+        }
+
         if let Some(session) = &mut self.pdf {
             let Some(info) = &session.info else {
                 return;
@@ -716,9 +802,9 @@ impl FastViewApp {
     }
 
     fn delete_current_to_trash(&mut self, ctx: &egui::Context) {
-        if self.pdf.is_some() {
-            // PDF 整本删除前二次确认，防误触
-            self.confirm_delete_pdf = true;
+        if self.pdf.is_some() || self.cad.is_some() {
+            // PDF / CAD 整份文档删除前二次确认，防误触
+            self.confirm_delete_doc = true;
             return;
         }
 
@@ -740,9 +826,39 @@ impl FastViewApp {
         }
     }
 
-    fn execute_delete_pdf(&mut self, ctx: &egui::Context) {
+    fn execute_delete_doc(&mut self, ctx: &egui::Context) {
+        if let Some(session) = &self.cad {
+            let path = session.path.clone();
+            let mut siblings = session.siblings.clone();
+            let cur_idx = session.sibling_index;
+            self.close_cad();
+            match trash::delete(&path) {
+                Ok(()) => {
+                    self.set_toast(format!(
+                        "已将 CAD 图纸移入回收站: {}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                    ));
+                    if cur_idx < siblings.len() {
+                        siblings.remove(cur_idx);
+                    }
+                    if !siblings.is_empty() {
+                        let next_idx = cur_idx.min(siblings.len() - 1);
+                        let next_path = siblings[next_idx].clone();
+                        self.open_cad(ctx, &next_path, Some((siblings, next_idx)));
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+                    }
+                }
+                Err(e) => {
+                    self.set_toast(format!("删除失败: {}", e));
+                    self.open_cad(ctx, &path, None);
+                }
+            }
+            return;
+        }
+
         let Some(path) = self.pdf.as_ref().map(|s| s.path.clone()) else {
-            self.confirm_delete_pdf = false;
+            self.confirm_delete_doc = false;
             return;
         };
         self.close_pdf();
@@ -826,7 +942,7 @@ impl FastViewApp {
         // 存在弹窗或文本输入焦点时暂停全局单键快捷键
         if self.pdf_password.is_some()
             || self.page_jump_open
-            || self.confirm_delete_pdf
+            || self.confirm_delete_doc
             || ctx.wants_keyboard_input()
         {
             return;
@@ -894,6 +1010,9 @@ impl FastViewApp {
             if i.key_pressed(Key::L) {
                 actions.push("rot_ccw");
             }
+            if i.key_pressed(Key::M) {
+                actions.push("cad_measure");
+            }
             if i.key_pressed(Key::H) {
                 actions.push("flip_h");
             }
@@ -947,6 +1066,21 @@ impl FastViewApp {
         for act in actions {
             match act {
                 "esc" => {
+                    if let Some(cad_s) = &mut self.cad {
+                        if cad_s.measure_mode {
+                            if cad_s.measure_start.is_some() {
+                                cad_s.clear_measure();
+                            } else {
+                                cad_s.measure_mode = false;
+                                self.set_toast("已退出测距模式");
+                            }
+                            continue;
+                        }
+                        if cad_s.show_layers {
+                            cad_s.show_layers = false;
+                            continue;
+                        }
+                    }
                     if self.is_fullscreen {
                         self.toggle_fullscreen(ctx);
                     } else {
@@ -955,17 +1089,38 @@ impl FastViewApp {
                 }
                 "next" => self.step_item(ctx, 1),
                 "prev" => self.step_item(ctx, -1),
-                "scroll_down" => self.scroll_vertical(ctx, canvas_rect, -140.0),
-                "scroll_up" => self.scroll_vertical(ctx, canvas_rect, 140.0),
+                "scroll_down" => {
+                    if !self.is_cad_mode() {
+                        self.scroll_vertical(ctx, canvas_rect, -140.0);
+                    }
+                }
+                "scroll_up" => {
+                    if !self.is_cad_mode() {
+                        self.scroll_vertical(ctx, canvas_rect, 140.0);
+                    }
+                }
                 "first" => {
-                    if self.is_pdf_mode() {
+                    if let Some(session) = &self.cad {
+                        if session.siblings.len() > 1 && session.sibling_index != 0 {
+                            let first_p = session.siblings[0].clone();
+                            let sibs = session.siblings.clone();
+                            self.open_cad(ctx, &first_p, Some((sibs, 0)));
+                        }
+                    } else if self.is_pdf_mode() {
                         self.jump_pdf_page(ctx, 1);
                     } else if self.list.jump_to(0) {
                         self.on_selection_changed(ctx, true);
                     }
                 }
                 "last" => {
-                    if let Some(count) = self
+                    if let Some(session) = &self.cad {
+                        let last = session.siblings.len().saturating_sub(1);
+                        if session.siblings.len() > 1 && session.sibling_index != last {
+                            let last_p = session.siblings[last].clone();
+                            let sibs = session.siblings.clone();
+                            self.open_cad(ctx, &last_p, Some((sibs, last)));
+                        }
+                    } else if let Some(count) = self
                         .pdf
                         .as_ref()
                         .and_then(|s| s.info.as_ref())
@@ -988,32 +1143,80 @@ impl FastViewApp {
                         }
                     }
                 }
-                "fit_width" => self.set_fit_width(canvas_rect),
+                "fit_width" => {
+                    if !self.is_cad_mode() {
+                        self.set_fit_width(canvas_rect);
+                    }
+                }
+                "cad_measure" => {
+                    if let Some(cad_s) = &mut self.cad {
+                        cad_s.measure_mode = !cad_s.measure_mode;
+                        cad_s.clear_measure();
+                        let on = cad_s.measure_mode;
+                        self.set_toast(if on {
+                            "两点测距已开启（自动端点捕捉，右键清空/退出）"
+                        } else {
+                            "已退出测距模式"
+                        });
+                    }
+                }
                 "rot_cw" => {
-                    self.rotation_steps = (self.rotation_steps + 1) % 4;
-                    self.set_toast(format!("顺时针旋转 {}°", self.rotation_steps as u16 * 90));
+                    if !self.is_cad_mode() {
+                        self.rotation_steps = (self.rotation_steps + 1) % 4;
+                        self.set_toast(format!("顺时针旋转 {}°", self.rotation_steps as u16 * 90));
+                    }
                 }
                 "rot_ccw" => {
-                    self.rotation_steps = (self.rotation_steps + 3) % 4;
-                    self.set_toast(format!("逆时针旋转 {}°", self.rotation_steps as u16 * 90));
+                    if let Some(cad_s) = &mut self.cad {
+                        cad_s.show_layers = !cad_s.show_layers;
+                    } else {
+                        self.rotation_steps = (self.rotation_steps + 3) % 4;
+                        self.set_toast(format!("逆时针旋转 {}°", self.rotation_steps as u16 * 90));
+                    }
                 }
                 "flip_h" => {
-                    self.flip_h = !self.flip_h;
-                    self.set_toast("水平翻转");
+                    if !self.is_cad_mode() {
+                        self.flip_h = !self.flip_h;
+                        self.set_toast("水平翻转");
+                    }
                 }
                 "flip_v" => {
-                    self.flip_v = !self.flip_v;
-                    self.set_toast("垂直翻转");
+                    if !self.is_cad_mode() {
+                        self.flip_v = !self.flip_v;
+                        self.set_toast("垂直翻转");
+                    }
                 }
                 "fullscreen" => self.toggle_fullscreen(ctx),
                 "info" => self.show_info = !self.show_info,
-                "thumbs" => self.show_thumbs = !self.show_thumbs,
+                "thumbs" => {
+                    if !self.is_cad_mode() {
+                        self.show_thumbs = !self.show_thumbs;
+                    }
+                }
                 "bg" => {
-                    self.bg_mode = self.bg_mode.next();
-                    self.set_toast(format!("背景切换: {}", self.bg_mode.label()));
+                    if self.is_cad_mode() {
+                        self.bg_mode = if self.bg_mode == BgMode::Light {
+                            BgMode::Dark
+                        } else {
+                            BgMode::Light
+                        };
+                        self.set_toast(if self.bg_mode == BgMode::Light {
+                            "CAD 背景: 白纸模式（自动反色）"
+                        } else {
+                            "CAD 背景: 经典黑底"
+                        });
+                    } else {
+                        self.bg_mode = self.bg_mode.next();
+                        self.set_toast(format!("背景切换: {}", self.bg_mode.label()));
+                    }
                 }
                 "space" => {
-                    if self.is_pdf_mode() {
+                    if self.is_cad_mode() {
+                        if let Some(cad_s) = &mut self.cad {
+                            cad_s.fit_to_rect(canvas_rect);
+                            self.set_toast("适应全图 (Zoom Extents)");
+                        }
+                    } else if self.is_pdf_mode() {
                         self.step_item(ctx, 1);
                     } else if let Some(a) = &mut self.active {
                         if a.image.is_animated() {
@@ -1026,20 +1229,44 @@ impl FastViewApp {
                     }
                 }
                 "zoom_100" => {
-                    self.zoom_at(1.0, canvas_rect.center(), canvas_rect);
-                    self.set_toast("100% 原始尺寸");
+                    if let Some(cad_s) = &mut self.cad {
+                        cad_s.fit_to_rect(canvas_rect);
+                        self.set_toast("适应全图 (Zoom Extents)");
+                    } else {
+                        self.zoom_at(1.0, canvas_rect.center(), canvas_rect);
+                        self.set_toast("100% 原始尺寸");
+                    }
                 }
-                "zoom_fit" => self.set_fit_window(),
+                "zoom_fit" => {
+                    if let Some(cad_s) = &mut self.cad {
+                        cad_s.fit_to_rect(canvas_rect);
+                        self.set_toast("适应全图 (Zoom Extents)");
+                    } else {
+                        self.set_fit_window();
+                    }
+                }
                 "zoom_in" => {
-                    self.zoom_at(self.zoom * 1.25, canvas_rect.center(), canvas_rect);
+                    if let Some(cad_s) = &mut self.cad {
+                        cad_s.zoom_at(1.25, canvas_rect.center(), canvas_rect);
+                    } else {
+                        self.zoom_at(self.zoom * 1.25, canvas_rect.center(), canvas_rect);
+                    }
                 }
                 "zoom_out" => {
-                    self.zoom_at(self.zoom / 1.25, canvas_rect.center(), canvas_rect);
+                    if let Some(cad_s) = &mut self.cad {
+                        cad_s.zoom_at(0.8, canvas_rect.center(), canvas_rect);
+                    } else {
+                        self.zoom_at(self.zoom / 1.25, canvas_rect.center(), canvas_rect);
+                    }
                 }
                 "delete" => self.delete_current_to_trash(ctx),
                 "explorer" => self.reveal_in_explorer(),
                 "reload" => {
-                    if let Some(session) = &self.pdf {
+                    if let Some(session) = &self.cad {
+                        let path = session.path.clone();
+                        self.open_cad(ctx, &path, None);
+                        self.set_toast("已重新加载 CAD 图纸");
+                    } else if let Some(session) = &self.pdf {
                         let path = session.path.clone();
                         let page = session.page_index;
                         let pwd = session.password.clone();
@@ -1053,7 +1280,11 @@ impl FastViewApp {
                         self.set_toast("已刷新目录与缓存");
                     }
                 }
-                "copy" => self.copy_to_clipboard(),
+                "copy" => {
+                    if !self.is_cad_mode() {
+                        self.copy_to_clipboard();
+                    }
+                }
                 "open" => self.open_file_dialog(ctx),
                 _ => {}
             }
@@ -1393,34 +1624,34 @@ impl FastViewApp {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("把任意图片、PDF 文档或文件夹拖到这里，或点击打开")
+                        RichText::new("把任意图片、PDF、CAD (DWG/DXF) 或文件夹拖到这里，或点击打开")
                             .size(14.0)
                             .color(Color32::from_rgb(155, 162, 176)),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "支持 JPG / PNG / WebP(动图) / GIF / BMP / TIFF / SVG / PDF(多页文档)",
+                            "支持 JPG / PNG / WebP / GIF / SVG / PDF(多页) / CAD 2D (DWG · DXF)",
                         )
                         .size(12.0)
                         .color(Color32::from_rgb(115, 122, 136)),
                     );
                     ui.add_space(22.0);
                     let btn = egui::Button::new(
-                        RichText::new("打开图片 / PDF (Ctrl+O)")
+                        RichText::new("打开图片 / PDF / CAD (Ctrl+O)")
                             .size(15.0)
                             .color(Color32::WHITE),
                     )
                     .fill(Color32::from_rgb(48, 120, 240))
                     .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(210.0, 40.0));
+                    .min_size(Vec2::new(240.0, 40.0));
                     if ui.add(btn).clicked() {
                         open_clicked = true;
                     }
                     ui.add_space(14.0);
                     ui.label(
                         RichText::new(
-                            "滚轮缩放 · ←/→ 切图翻页 · W 适宽 · G 跳页 · R 旋转 · F 全屏 · Esc 退出",
+                            "滚轮缩放 · ←/→ 切图翻页 · L 图层 · M 测距 · W 适宽 · G 跳页 · Esc 退出",
                         )
                         .size(11.5)
                         .color(Color32::from_rgb(105, 112, 126)),
@@ -1435,85 +1666,141 @@ impl FastViewApp {
 
     fn draw_overlays(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
         let has_content = self.has_active_content();
+        let cad_keep_hud = self
+            .cad
+            .as_ref()
+            .map(|c| c.show_layers || c.measure_mode)
+            .unwrap_or(false);
         let hud_visible = !has_content
             || self.show_info
             || self.show_thumbs
             || self.page_jump_open
+            || cad_keep_hud
             || self.last_mouse_move.elapsed() < Duration::from_millis(2400);
 
         if hud_visible && has_content {
             let rem = Duration::from_millis(2500).saturating_sub(self.last_mouse_move.elapsed());
-            if !rem.is_zero() && !self.show_info && !self.show_thumbs && !self.page_jump_open {
+            if !rem.is_zero()
+                && !self.show_info
+                && !self.show_thumbs
+                && !self.page_jump_open
+                && !cad_keep_hud
+            {
                 ctx.request_repaint_after(rem);
             }
         }
 
         // 1. 顶部极细半透明信息栏
-        let has_top_target = self.pdf.is_some() || !self.list.is_empty();
+        let has_top_target = self.cad.is_some() || self.pdf.is_some() || !self.list.is_empty();
         if hud_visible && has_top_target {
-            let (badge, counter_text, cur_name, meta_text) = if let Some(session) = &self.pdf {
-                let name = session
-                    .path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("PDF")
-                    .to_string();
-                let counter = if let Some(info) = &session.info {
-                    format!("第 {}/{} 页", session.page_index + 1, info.page_count)
-                } else {
-                    "加载中".to_string()
-                };
-                let meta = match (&session.info, &session.active_page) {
-                    (Some(info), Some(act)) => {
-                        let mm_w = act.page.logical_w * 25.4 / 96.0;
-                        let mm_h = act.page.logical_h * 25.4 / 96.0;
-                        let paper = detect_paper_label(mm_w, mm_h)
-                            .map(|n| format!("{} · ", n))
-                            .unwrap_or_default();
-                        format!(
-                            "{}{:.0}×{:.0} mm · {:.0} DPI · {} · {:.0}%",
-                            paper,
-                            mm_w,
-                            mm_h,
-                            act.page.dpi,
-                            format_bytes(info.file_size),
-                            self.zoom * 100.0
-                        )
-                    }
-                    (Some(info), None) => format!("渲染中... · {}", format_bytes(info.file_size)),
-                    _ => "解析 PDF 中...".to_string(),
-                };
-                (Some("PDF"), counter, name, meta)
-            } else {
-                let cur_name = self
-                    .list
-                    .current()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let counter = format!("{}/{}", self.list.index + 1, self.list.len());
-                let meta = if let Some(act) = &self.active {
-                    let m = &act.image.meta;
-                    let anim = if act.image.is_animated() {
-                        format!(" · 帧 {}/{}", act.frame_idx + 1, act.image.frames.len())
+            let (badge, badge_col, counter_text, cur_name, meta_text) =
+                if let Some(session) = &self.cad {
+                    let name = session
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("CAD")
+                        .to_string();
+                    let counter = if session.siblings.len() > 1 {
+                        format!("{}/{}", session.sibling_index + 1, session.siblings.len())
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{}×{} · {} · {}{} · {:.0}%",
-                        m.orig_width,
-                        m.orig_height,
-                        m.format_name,
-                        m.human_size(),
-                        anim,
-                        self.zoom * 100.0
+                    let meta = if let Some(v) = &session.view {
+                        let sp_name = session
+                            .current_space()
+                            .map(|s| s.name.as_str())
+                            .unwrap_or("Model");
+                        let vis_l = v.layers.iter().filter(|l| l.visible).count();
+                        format!(
+                            "{} · {} · {} 图元 · {}/{} 图层 · {} · {} ms",
+                            v.format_label,
+                            sp_name,
+                            v.total_entities,
+                            vis_l,
+                            v.layers.len(),
+                            format_bytes(v.file_size),
+                            v.load_ms
+                        )
+                    } else {
+                        "解析 CAD 中...".to_string()
+                    };
+                    (
+                        Some("CAD"),
+                        Color32::from_rgb(16, 152, 173),
+                        counter,
+                        name,
+                        meta,
+                    )
+                } else if let Some(session) = &self.pdf {
+                    let name = session
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("PDF")
+                        .to_string();
+                    let counter = if let Some(info) = &session.info {
+                        format!("第 {}/{} 页", session.page_index + 1, info.page_count)
+                    } else {
+                        "加载中".to_string()
+                    };
+                    let meta = match (&session.info, &session.active_page) {
+                        (Some(info), Some(act)) => {
+                            let mm_w = act.page.logical_w * 25.4 / 96.0;
+                            let mm_h = act.page.logical_h * 25.4 / 96.0;
+                            let paper = detect_paper_label(mm_w, mm_h)
+                                .map(|n| format!("{} · ", n))
+                                .unwrap_or_default();
+                            format!(
+                                "{}{:.0}×{:.0} mm · {:.0} DPI · {} · {:.0}%",
+                                paper,
+                                mm_w,
+                                mm_h,
+                                act.page.dpi,
+                                format_bytes(info.file_size),
+                                self.zoom * 100.0
+                            )
+                        }
+                        (Some(info), None) => format!("渲染中... · {}", format_bytes(info.file_size)),
+                        _ => "解析 PDF 中...".to_string(),
+                    };
+                    (
+                        Some("PDF"),
+                        Color32::from_rgb(218, 68, 83),
+                        counter,
+                        name,
+                        meta,
                     )
                 } else {
-                    "加载中...".to_string()
+                    let cur_name = self
+                        .list
+                        .current()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let counter = format!("{}/{}", self.list.index + 1, self.list.len());
+                    let meta = if let Some(act) = &self.active {
+                        let m = &act.image.meta;
+                        let anim = if act.image.is_animated() {
+                            format!(" · 帧 {}/{}", act.frame_idx + 1, act.image.frames.len())
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{}×{} · {} · {}{} · {:.0}%",
+                            m.orig_width,
+                            m.orig_height,
+                            m.format_name,
+                            m.human_size(),
+                            anim,
+                            self.zoom * 100.0
+                        )
+                    } else {
+                        "加载中...".to_string()
+                    };
+                    (None, Color32::TRANSPARENT, counter, cur_name, meta)
                 };
-                (None, counter, cur_name, meta)
-            };
 
             egui::Area::new(egui::Id::new("fv_top_bar"))
                 .fixed_pos(Pos2::new(canvas_rect.left(), canvas_rect.top()))
@@ -1532,7 +1819,7 @@ impl FastViewApp {
                             ui.horizontal_centered(|ui| {
                                 if let Some(b) = badge {
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgb(218, 68, 83))
+                                        .fill(badge_col)
                                         .corner_radius(CornerRadius::same(4))
                                         .inner_margin(egui::Margin::symmetric(5, 1))
                                         .show(ui, |ui| {
@@ -1545,13 +1832,15 @@ impl FastViewApp {
                                         });
                                     ui.add_space(4.0);
                                 }
-                                ui.label(
-                                    RichText::new(&counter_text)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(100, 175, 255)),
-                                );
-                                ui.add_space(6.0);
+                                if !counter_text.is_empty() {
+                                    ui.label(
+                                        RichText::new(&counter_text)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(100, 175, 255)),
+                                    );
+                                    ui.add_space(6.0);
+                                }
                                 ui.label(
                                     RichText::new(&cur_name)
                                         .size(13.0)
@@ -1631,8 +1920,158 @@ impl FastViewApp {
             }
         }
 
-        // 3. 底部悬浮工具胶囊（自动淡出）
-        if hud_visible && has_content {
+        // 3. 底部悬浮工具胶囊（CAD 模式采用专属矢量工具栏）
+        if hud_visible && has_content && self.is_cad_mode() {
+            let mut cmd_prev = false;
+            let mut cmd_next = false;
+            let mut cmd_open = false;
+            let mut cmd_trash = false;
+            let mut cmd_explorer = false;
+            let mut cmd_fullscreen = false;
+            let mut toast_msg: Option<&'static str> = None;
+
+            if let Some(cad_s) = &mut self.cad {
+                let multi_cad = cad_s.siblings.len() > 1;
+                egui::Area::new(egui::Id::new("fv_cad_toolbar"))
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(22, 24, 30, 228))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if multi_cad {
+                                        if tb_btn(ui, "◀", "上一份 CAD 图纸 (←)").clicked() {
+                                            cmd_prev = true;
+                                        }
+                                        if tb_btn(ui, "▶", "下一份 CAD 图纸 (→)").clicked() {
+                                            cmd_next = true;
+                                        }
+                                        ui.separator();
+                                    }
+                                    if tb_btn(ui, "－", "缩小 (-)").clicked() {
+                                        cad_s.zoom_at(0.8, canvas_rect.center(), canvas_rect);
+                                    }
+                                    if tb_btn(ui, "适应全图", "适应全图 Zoom Extents (0 / 双击)")
+                                        .clicked()
+                                    {
+                                        cad_s.fit_to_rect(canvas_rect);
+                                        toast_msg = Some("适应全图 (Zoom Extents)");
+                                    }
+                                    if tb_btn(ui, "＋", "放大 (+)").clicked() {
+                                        cad_s.zoom_at(1.25, canvas_rect.center(), canvas_rect);
+                                    }
+                                    ui.separator();
+                                    if tb_toggle(ui, "图层", cad_s.show_layers, "图层管理面板 (L)")
+                                        .clicked()
+                                    {
+                                        cad_s.show_layers = !cad_s.show_layers;
+                                    }
+                                    if tb_toggle(
+                                        ui,
+                                        "测距",
+                                        cad_s.measure_mode,
+                                        "两点测距，支持自动端点捕捉 (M)",
+                                    )
+                                    .clicked()
+                                    {
+                                        cad_s.measure_mode = !cad_s.measure_mode;
+                                        cad_s.clear_measure();
+                                        toast_msg = Some(if cad_s.measure_mode {
+                                            "两点测距已开启（点击两点测量，右键清空/退出）"
+                                        } else {
+                                            "已退出测距模式"
+                                        });
+                                    }
+                                    if tb_toggle(ui, "网格", cad_s.show_grid, "开关工程辅助网格")
+                                        .clicked()
+                                    {
+                                        cad_s.show_grid = !cad_s.show_grid;
+                                    }
+                                    if tb_toggle(ui, "粗线", cad_s.thick_lines, "高分屏线条加粗显示")
+                                        .clicked()
+                                    {
+                                        cad_s.thick_lines = !cad_s.thick_lines;
+                                    }
+                                    let bg_lbl = if self.bg_mode == BgMode::Light {
+                                        "白纸"
+                                    } else {
+                                        "黑底"
+                                    };
+                                    if tb_btn(ui, bg_lbl, "切换黑底 / 白纸背景，自动反色 (B)")
+                                        .clicked()
+                                    {
+                                        self.bg_mode = if self.bg_mode == BgMode::Light {
+                                            BgMode::Dark
+                                        } else {
+                                            BgMode::Light
+                                        };
+                                    }
+                                    if tb_toggle(ui, "信息", self.show_info, "CAD 图纸详情 (I)")
+                                        .clicked()
+                                    {
+                                        self.show_info = !self.show_info;
+                                    }
+                                    ui.separator();
+                                    if tb_btn(ui, "定位", "在资源管理器中定位 (E)").clicked() {
+                                        cmd_explorer = true;
+                                    }
+                                    if tb_btn(ui, "打开", "打开图片 / PDF / CAD (Ctrl+O)").clicked()
+                                    {
+                                        cmd_open = true;
+                                    }
+                                    if tb_btn(ui, "全屏", "全屏切换 (F / F11)").clicked() {
+                                        cmd_fullscreen = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("删除")
+                                                    .size(12.5)
+                                                    .color(Color32::from_rgb(248, 120, 120)),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text("安全移入回收站 (Del)")
+                                        .clicked()
+                                    {
+                                        cmd_trash = true;
+                                    }
+                                });
+                            });
+                    });
+            }
+
+            if let Some(m) = toast_msg {
+                self.set_toast(m);
+            }
+            if cmd_prev {
+                self.step_item(ctx, -1);
+            }
+            if cmd_next {
+                self.step_item(ctx, 1);
+            }
+            if cmd_open {
+                self.open_file_dialog(ctx);
+            }
+            if cmd_trash {
+                self.delete_current_to_trash(ctx);
+            }
+            if cmd_explorer {
+                self.reveal_in_explorer();
+            }
+            if cmd_fullscreen {
+                self.toggle_fullscreen(ctx);
+            }
+        } else if hud_visible && has_content {
             let bottom_offset = if self.show_thumbs { 112.0 } else { 18.0 };
             let is_pdf = self.is_pdf_mode();
             let pdf_page_label = self.pdf.as_ref().and_then(|s| {
@@ -1838,8 +2277,12 @@ impl FastViewApp {
             }
         }
 
-        // 4. 底部缩略图预览栏（T 键开关，同时支持图片列表与 PDF 页面列表）
-        if self.show_thumbs {
+        // 4. 底部缩略图预览栏 / CAD 图层与坐标浮层
+        if let Some(cad_s) = &mut self.cad {
+            let light = self.bg_mode == BgMode::Light;
+            cad_view::draw_cad_hud_extras(cad_s, ctx, canvas_rect);
+            cad_view::draw_cad_layer_panel(cad_s, ctx, canvas_rect, light);
+        } else if self.show_thumbs {
             if self.pdf.is_some() {
                 self.draw_pdf_thumbnail_strip(ctx, canvas_rect);
             } else if !self.list.is_empty() {
@@ -1847,9 +2290,11 @@ impl FastViewApp {
             }
         }
 
-        // 5. 右侧半透明 EXIF / PDF 详情面板（I 键开关）
+        // 5. 右侧半透明 EXIF / PDF / CAD 详情面板（I 键开关）
         if self.show_info {
-            if self.pdf.is_some() {
+            if let Some(cad_s) = &self.cad {
+                cad_view::draw_cad_info_panel(cad_s, ctx, canvas_rect);
+            } else if self.pdf.is_some() {
                 self.draw_pdf_info_panel(ctx, canvas_rect);
             } else {
                 self.draw_info_panel(ctx, canvas_rect);
@@ -1866,9 +2311,9 @@ impl FastViewApp {
             self.draw_pdf_password_modal(ctx);
         }
 
-        // 8. PDF 删除二次确认模态框
-        if self.confirm_delete_pdf {
-            self.draw_delete_pdf_confirm_modal(ctx);
+        // 8. PDF / CAD 删除二次确认模态框
+        if self.confirm_delete_doc {
+            self.draw_delete_doc_confirm_modal(ctx);
         }
 
         // 9. 中央上方极简 Toast 提示（1.4 秒自动消失）
@@ -2096,22 +2541,28 @@ impl FastViewApp {
         }
     }
 
-    fn draw_delete_pdf_confirm_modal(&mut self, ctx: &egui::Context) {
-        let Some(name) = self
-            .pdf
+    fn draw_delete_doc_confirm_modal(&mut self, ctx: &egui::Context) {
+        let (kind_label, path_opt) = if let Some(s) = &self.cad {
+            ("CAD 图纸", Some(s.path.clone()))
+        } else if let Some(s) = &self.pdf {
+            ("PDF 文档", Some(s.path.clone()))
+        } else {
+            ("", None)
+        };
+        let Some(name) = path_opt
             .as_ref()
-            .and_then(|s| s.path.file_name())
+            .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .map(|s| s.to_string())
         else {
-            self.confirm_delete_pdf = false;
+            self.confirm_delete_doc = false;
             return;
         };
 
         let mut do_delete = false;
         let mut cancel = false;
 
-        egui::Area::new(egui::Id::new("fv_delete_pdf_modal"))
+        egui::Area::new(egui::Id::new("fv_delete_doc_modal"))
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -2133,9 +2584,12 @@ impl FastViewApp {
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!("确定将整份 PDF 文档移入回收站吗？\n{}", name))
-                                .size(13.0)
-                                .color(Color32::from_rgb(200, 208, 220)),
+                            RichText::new(format!(
+                                "确定将整份 {} 移入回收站吗？\n{}",
+                                kind_label, name
+                            ))
+                            .size(13.0)
+                            .color(Color32::from_rgb(200, 208, 220)),
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
@@ -2175,9 +2629,9 @@ impl FastViewApp {
             });
 
         if cancel {
-            self.confirm_delete_pdf = false;
+            self.confirm_delete_doc = false;
         } else if do_delete {
-            self.execute_delete_pdf(ctx);
+            self.execute_delete_doc(ctx);
         }
     }
 
@@ -2652,15 +3106,65 @@ impl eframe::App for FastViewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.cache.bind_context(ctx);
         self.pdf_engine.bind_context(ctx);
+        self.cad_engine.bind_context(ctx);
 
         // 1A. 拉取后台异步解码完成的图片
         let completed = self.cache.poll();
-        if !completed.is_empty() && !self.is_pdf_mode() {
+        if !completed.is_empty() && !self.is_pdf_mode() && !self.is_cad_mode() {
             if let Some(cur) = self.list.current().cloned() {
                 let need_apply = self.active.as_ref().map(|a| a.path != cur).unwrap_or(true);
                 if need_apply {
                     if let Some(entry) = self.cache.get(&cur) {
                         self.apply_cache_entry(ctx, &cur, entry);
+                    }
+                }
+            }
+        }
+
+        // 1D. 拉取后台异步解析编译完成的 CAD 图纸
+        for outcome in self.cad_engine.poll() {
+            match outcome {
+                CadOpenOutcome::Opened(view) => {
+                    if let Some(session) = &mut self.cad {
+                        if session.doc_id == view.doc_id {
+                            let name = view
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("CAD");
+                            let title = if session.siblings.len() > 1 {
+                                format!(
+                                    "{} [{}/{}] [{}] - FastView",
+                                    name,
+                                    session.sibling_index + 1,
+                                    session.siblings.len(),
+                                    view.format_label
+                                )
+                            } else {
+                                format!("{} [{}] - FastView", name, view.format_label)
+                            };
+                            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+                            session.view = Some(*view);
+                            session.active_space = 0;
+                            session.needs_fit = true;
+                            self.last_error = None;
+                        }
+                    }
+                }
+                CadOpenOutcome::Error { doc_id, message } => {
+                    if let Some(session) = &self.cad {
+                        if session.doc_id == doc_id {
+                            let name = session
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("CAD");
+                            ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                                "{} [打开失败] - FastView",
+                                name
+                            )));
+                            self.last_error = Some(message);
+                        }
                     }
                 }
             }
@@ -2758,11 +3262,42 @@ impl eframe::App for FastViewApp {
 
         // 3. 渲染主画布（全窗口无多余边框）
         let mut canvas_rect = Rect::NOTHING;
+        let mut cad_event = CadCanvasEvent::None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                canvas_rect = self.draw_image_canvas(ui, ctx);
+                if let Some(cad_s) = &mut self.cad {
+                    let light = self.bg_mode == BgMode::Light;
+                    let (r, ev) = cad_view::draw_cad_canvas(
+                        cad_s,
+                        ui,
+                        ctx,
+                        light,
+                        self.last_error.as_deref(),
+                    );
+                    canvas_rect = r;
+                    cad_event = ev;
+                } else {
+                    canvas_rect = self.draw_image_canvas(ui, ctx);
+                }
             });
+
+        match cad_event {
+            CadCanvasEvent::None => {}
+            CadCanvasEvent::Toast(msg) => self.set_toast(msg),
+            CadCanvasEvent::StepDrawing(d) => self.step_item(ctx, d),
+            CadCanvasEvent::OpenDialog => self.open_file_dialog(ctx),
+            CadCanvasEvent::ToggleBg => {
+                self.bg_mode = if self.bg_mode == BgMode::Light {
+                    BgMode::Dark
+                } else {
+                    BgMode::Light
+                };
+            }
+            CadCanvasEvent::ToggleInfo => self.show_info = !self.show_info,
+            CadCanvasEvent::RevealExplorer => self.reveal_in_explorer(),
+            CadCanvasEvent::RequestDelete => self.delete_current_to_trash(ctx),
+        }
 
         // 4. 快捷键 / 鼠标侧键 / 拖放打开
         self.handle_shortcuts_and_drops(ctx, canvas_rect);

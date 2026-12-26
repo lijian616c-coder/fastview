@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cache;
+mod cad;
+mod cad_view;
 mod decoder;
 mod exif_meta;
 mod pdf;
