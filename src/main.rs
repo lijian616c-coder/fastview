@@ -3,6 +3,7 @@
 mod cache;
 mod decoder;
 mod exif_meta;
+mod pdf;
 mod scanner;
 mod viewer;
 

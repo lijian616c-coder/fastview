@@ -1,6 +1,11 @@
 use crate::cache::{CacheEntry, ImageCache};
 use crate::decoder::DecodedImage;
-use crate::scanner::ImageList;
+use crate::exif_meta::format_bytes;
+use crate::pdf::{
+    self, detect_paper_label, quantize_render_dim, PdfDocInfo, PdfEngine, PdfOpenOutcome,
+    PdfPageEntry, PdfRenderedPage, PDF_BASE_RENDER_DIM,
+};
+use crate::scanner::{strip_unc_prefix, ImageList};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Mesh, PointerButton,
     Pos2, Rect, RichText, Sense, Stroke, TextureFilter, TextureHandle, TextureOptions, Vec2,
@@ -38,10 +43,20 @@ impl BgMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WheelMode {
-    /// 经典 2345 看图王模式：滚轮缩放，方向键/侧键切图
+    /// 经典 2345 看图王模式：滚轮缩放，方向键/侧键切图或翻页
     Zoom,
-    /// 滚轮切图，Ctrl+滚轮缩放
+    /// 滚轮切图/翻页，Ctrl+滚轮缩放
     Navigate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    /// 自由缩放/拖拽
+    Free,
+    /// 适应完整窗口
+    FitWindow,
+    /// 适合窗口宽度（阅读 PDF / 长图神器）
+    FitWidth,
 }
 
 struct ActiveTexture {
@@ -53,15 +68,55 @@ struct ActiveTexture {
     paused: bool,
 }
 
+struct ActivePdfPage {
+    page_index: u32,
+    page: Arc<PdfRenderedPage>,
+    texture: TextureHandle,
+}
+
+struct PdfSession {
+    doc_id: u64,
+    path: PathBuf,
+    info: Option<PdfDocInfo>,
+    page_index: u32,
+    /// 用于 F5 刷新后尽量恢复原页码
+    restore_page: Option<u32>,
+    /// 记录已解锁的密码（仅驻留内存，供 F5 刷新重用，关闭文档立即清除）
+    password: Option<String>,
+    nav_gen: u64,
+    active_page: Option<ActivePdfPage>,
+    thumb_textures: HashMap<u32, TextureHandle>,
+    last_zoom_change: Instant,
+    pending_align_top: bool,
+}
+
+struct PdfPasswordPrompt {
+    path: PathBuf,
+    input: String,
+    wrong_password: bool,
+    just_opened: bool,
+}
+
 pub struct FastViewApp {
+    // 图像模式状态
     list: ImageList,
     cache: ImageCache,
     active: Option<ActiveTexture>,
-    last_error: Option<String>,
     current_gen: u64,
+    thumb_textures: HashMap<PathBuf, TextureHandle>,
 
-    // 视图变换（全部在 GPU 端实时生效，零 CPU 拷贝）
-    fit_mode: bool,
+    // PDF 多页浏览状态
+    pdf_engine: PdfEngine,
+    pdf: Option<PdfSession>,
+    pdf_password: Option<PdfPasswordPrompt>,
+    page_jump_open: bool,
+    page_jump_input: String,
+    page_jump_focus: bool,
+    confirm_delete_pdf: bool,
+
+    // 共享错误与视图变换（全部在 GPU 端实时生效，零 CPU 拷贝）
+    last_error: Option<String>,
+    fit_mode: FitMode,
     zoom: f32,
     pan: Vec2,
     /// 0, 1, 2, 3 -> 0°, 90°, 180°, 270° 顺时针
@@ -78,8 +133,6 @@ pub struct FastViewApp {
     last_mouse_move: Instant,
     toast: Option<(String, Instant)>,
 
-    // 底部缩略图 GPU 纹理缓存
-    thumb_textures: HashMap<PathBuf, TextureHandle>,
     // 透明棋盘格复用纹理
     checker_tex: Option<TextureHandle>,
 }
@@ -89,14 +142,24 @@ impl FastViewApp {
         setup_style_and_fonts(&cc.egui_ctx);
         let cache = ImageCache::new();
         cache.bind_context(&cc.egui_ctx);
+        let pdf_engine = PdfEngine::new();
+        pdf_engine.bind_context(&cc.egui_ctx);
 
         let mut app = Self {
             list: ImageList::default(),
             cache,
             active: None,
-            last_error: None,
             current_gen: 1,
-            fit_mode: true,
+            thumb_textures: HashMap::new(),
+            pdf_engine,
+            pdf: None,
+            pdf_password: None,
+            page_jump_open: false,
+            page_jump_input: String::new(),
+            page_jump_focus: false,
+            confirm_delete_pdf: false,
+            last_error: None,
+            fit_mode: FitMode::FitWindow,
             zoom: 1.0,
             pan: Vec2::ZERO,
             rotation_steps: 0,
@@ -109,7 +172,6 @@ impl FastViewApp {
             wheel_mode: WheelMode::Zoom,
             last_mouse_move: Instant::now(),
             toast: None,
-            thumb_textures: HashMap::new(),
             checker_tex: None,
         };
 
@@ -119,25 +181,135 @@ impl FastViewApp {
         app
     }
 
+    fn is_pdf_mode(&self) -> bool {
+        self.pdf.is_some()
+    }
+
+    fn has_active_content(&self) -> bool {
+        self.active.is_some()
+            || self
+                .pdf
+                .as_ref()
+                .and_then(|s| s.active_page.as_ref())
+                .is_some()
+    }
+
+    fn current_file_path(&self) -> Option<&PathBuf> {
+        if let Some(session) = &self.pdf {
+            Some(&session.path)
+        } else {
+            self.list.current()
+        }
+    }
+
+    fn item_count(&self) -> usize {
+        if let Some(session) = &self.pdf {
+            session.info.as_ref().map(|i| i.page_count as usize).unwrap_or(0)
+        } else {
+            self.list.len()
+        }
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
+    fn close_pdf(&mut self) {
+        if self.pdf.is_some() {
+            self.pdf_engine.close();
+            self.pdf = None;
+        }
+        self.pdf_password = None;
+        self.page_jump_open = false;
+        self.confirm_delete_pdf = false;
+    }
+
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
-        self.list = ImageList::open(path);
-        self.thumb_textures.clear();
-        self.on_selection_changed(ctx, true);
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let clean = strip_unc_prefix(canonical);
+
+        if clean.is_file() && pdf::is_pdf(&clean) {
+            // 切换到 PDF 多页模式，释放普通图片缓存避免占内存
+            self.list = ImageList::default();
+            self.active = None;
+            self.thumb_textures.clear();
+            self.cache.clear_all();
+            self.open_pdf(ctx, &clean, None, None);
+        } else {
+            // 切换到普通图片模式，释放 PDF 文档及缓存
+            self.close_pdf();
+            self.list = ImageList::open(&clean);
+            self.thumb_textures.clear();
+            self.on_selection_changed(ctx, true);
+        }
+    }
+
+    fn open_pdf(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        password: Option<String>,
+        restore_page: Option<u32>,
+    ) {
+        self.last_error = None;
+        self.pdf_password = None;
+        self.page_jump_open = false;
+        self.confirm_delete_pdf = false;
+
+        if restore_page.is_none() {
+            self.fit_mode = FitMode::FitWindow;
+            self.pan = Vec2::ZERO;
+            self.rotation_steps = 0;
+            self.flip_h = false;
+            self.flip_v = false;
+        }
+
+        let doc_id = self.pdf_engine.open(path, password.clone());
+        let nav_gen = self.pdf_engine.bump_nav_gen();
+        self.pdf = Some(PdfSession {
+            doc_id,
+            path: path.to_path_buf(),
+            info: None,
+            page_index: restore_page.unwrap_or(0),
+            restore_page,
+            password,
+            nav_gen,
+            active_page: None,
+            thumb_textures: HashMap::new(),
+            last_zoom_change: Instant::now(),
+            pending_align_top: false,
+        });
+
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("PDF");
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} [加载中...] - FastView", name)));
     }
 
     fn open_file_dialog(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new().add_filter(
-            "图片文件",
-            &[
-                "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
-                "tga", "qoi", "hdr",
-            ],
-        );
-        if let Some(dir) = &self.list.dir {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(
+                "图片与 PDF 文档",
+                &[
+                    "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
+                    "svg", "tga", "qoi", "hdr", "pdf",
+                ],
+            )
+            .add_filter(
+                "图片文件",
+                &[
+                    "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
+                    "svg", "tga", "qoi", "hdr",
+                ],
+            )
+            .add_filter("PDF 文档", &["pdf"]);
+
+        if let Some(dir) = self
+            .current_file_path()
+            .and_then(|p| p.parent())
+            .or(self.list.dir.as_deref())
+        {
             dialog = dialog.set_directory(dir);
         }
         if let Some(file) = dialog.pick_file() {
@@ -148,7 +320,7 @@ impl FastViewApp {
     fn on_selection_changed(&mut self, ctx: &egui::Context, reset_transform: bool) {
         self.last_error = None;
         if reset_transform {
-            self.fit_mode = true;
+            self.fit_mode = FitMode::FitWindow;
             self.pan = Vec2::ZERO;
             self.rotation_steps = 0;
             self.flip_h = false;
@@ -185,6 +357,61 @@ impl FastViewApp {
         self.cache.request_preload(&neighbors, self.current_gen);
     }
 
+    fn on_pdf_page_changed(&mut self, ctx: &egui::Context) {
+        self.last_error = None;
+        let Some(session) = &mut self.pdf else {
+            return;
+        };
+        let Some(info) = session.info.clone() else {
+            return;
+        };
+        let page_count = info.page_count.max(1);
+        if session.page_index >= page_count {
+            session.page_index = page_count - 1;
+        }
+        let doc_id = session.doc_id;
+        let page_index = session.page_index;
+        let nav_gen = self.pdf_engine.bump_nav_gen();
+        session.nav_gen = nav_gen;
+        session.last_zoom_change = Instant::now();
+        session.pending_align_top = true;
+
+        let title = format!(
+            "{} [第 {}/{} 页] - FastView",
+            session
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("PDF"),
+            page_index + 1,
+            page_count
+        );
+        ctx.send_viewport_cmd(ViewportCommand::Title(title));
+
+        // 命中缓存瞬间切换；未命中则最高优先级异步渲染
+        if let Some(entry) = self.pdf_engine.get_page(doc_id, page_index) {
+            self.apply_pdf_page_entry(ctx, page_index, entry);
+        } else {
+            self.pdf_engine
+                .request_page(doc_id, page_index, PDF_BASE_RENDER_DIM, nav_gen, true);
+        }
+
+        // 后台预加载相邻页（优先预读后面 3 页 + 前面 2 页，连续翻页 0 延迟）
+        let offsets: &[i64] = &[1, -1, 2, 3, -2];
+        for &off in offsets {
+            let next = page_index as i64 + off;
+            if next >= 0 && (next as u32) < page_count {
+                self.pdf_engine.request_page(
+                    doc_id,
+                    next as u32,
+                    PDF_BASE_RENDER_DIM,
+                    nav_gen,
+                    false,
+                );
+            }
+        }
+    }
+
     fn apply_cache_entry(&mut self, ctx: &egui::Context, path: &Path, entry: CacheEntry) {
         match entry {
             CacheEntry::Ready(img) => {
@@ -206,7 +433,69 @@ impl FastViewApp {
         }
     }
 
-    fn step_image(&mut self, ctx: &egui::Context, delta: isize) {
+    fn apply_pdf_page_entry(
+        &mut self,
+        ctx: &egui::Context,
+        page_index: u32,
+        entry: PdfPageEntry,
+    ) {
+        let Some(session) = &mut self.pdf else {
+            return;
+        };
+        match entry {
+            PdfPageEntry::Ready(page) => {
+                self.last_error = None;
+                let opts = TextureOptions {
+                    magnification: TextureFilter::Linear,
+                    minification: TextureFilter::Linear,
+                    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                    mipmap_mode: Some(TextureFilter::Linear),
+                };
+                let color_img = ColorImage::from_rgba_unmultiplied(
+                    [page.width as usize, page.height as usize],
+                    &page.rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("pdf_{}_{}_{}", page.doc_id, page_index, page.quality_dim),
+                    color_img,
+                    opts,
+                );
+                session.active_page = Some(ActivePdfPage {
+                    page_index,
+                    page,
+                    texture: tex,
+                });
+            }
+            PdfPageEntry::Error(err) => {
+                session.active_page = None;
+                self.last_error = Some(err);
+            }
+        }
+    }
+
+    fn step_item(&mut self, ctx: &egui::Context, delta: isize) {
+        if let Some(session) = &mut self.pdf {
+            let Some(info) = &session.info else {
+                return;
+            };
+            let count = info.page_count as isize;
+            if count <= 1 {
+                self.set_toast("当前 PDF 共 1 页");
+                return;
+            }
+            let cur = session.page_index as isize;
+            let next = (cur + delta).clamp(0, count - 1);
+            if next != cur {
+                session.page_index = next as u32;
+                self.on_pdf_page_changed(ctx);
+            } else if delta < 0 {
+                self.set_toast("已是第 1 页");
+            } else {
+                self.set_toast(format!("已是最后 1 页 (共 {} 页)", count));
+            }
+            return;
+        }
+
         if self.list.step(delta) {
             self.on_selection_changed(ctx, true);
         } else if self.list.len() == 1 {
@@ -214,15 +503,45 @@ impl FastViewApp {
         }
     }
 
-    fn effective_image_size(&self) -> Option<Vec2> {
+    fn jump_pdf_page(&mut self, ctx: &egui::Context, target_1based: u32) {
+        let Some(session) = &mut self.pdf else {
+            return;
+        };
+        let Some(info) = &session.info else {
+            return;
+        };
+        let clamped = target_1based.clamp(1, info.page_count.max(1)) - 1;
+        if clamped != session.page_index {
+            session.page_index = clamped;
+            self.on_pdf_page_changed(ctx);
+        }
+    }
+
+    fn active_texture_and_logical_size(&self) -> Option<(egui::TextureId, Vec2)> {
+        if let Some(session) = &self.pdf {
+            let act = session.active_page.as_ref()?;
+            let raw = Vec2::new(act.page.logical_w, act.page.logical_h);
+            let eff = if self.rotation_steps % 2 == 1 {
+                Vec2::new(raw.y, raw.x)
+            } else {
+                raw
+            };
+            return Some((act.texture.id(), eff));
+        }
+
         let act = self.active.as_ref()?;
         let tex = act.textures.get(act.frame_idx)?;
         let sz = tex.size_vec2();
-        if self.rotation_steps % 2 == 1 {
-            Some(Vec2::new(sz.y, sz.x))
+        let eff = if self.rotation_steps % 2 == 1 {
+            Vec2::new(sz.y, sz.x)
         } else {
-            Some(sz)
-        }
+            sz
+        };
+        Some((tex.id(), eff))
+    }
+
+    fn effective_image_size(&self) -> Option<Vec2> {
+        self.active_texture_and_logical_size().map(|(_, sz)| sz)
     }
 
     fn compute_fit_zoom(&self, canvas_size: Vec2) -> f32 {
@@ -232,51 +551,163 @@ impl FastViewApp {
         if img_sz.x <= 0.0 || img_sz.y <= 0.0 {
             return 1.0;
         }
-        let margin = 12.0;
+        let margin = if self.is_pdf_mode() { 24.0 } else { 12.0 };
         let avail_w = (canvas_size.x - margin).max(32.0);
         let avail_h = (canvas_size.y - margin).max(32.0);
         let fit = (avail_w / img_sz.x).min(avail_h / img_sz.y);
-        // 经典看图王体验：小图默认按 1:1 清晰显示，大图自动缩小适应窗口
-        fit.min(1.0).max(0.01)
+        if self.is_pdf_mode() {
+            // PDF 为矢量文档，允许平滑放大铺满窗口（放大后自动高清重渲）
+            fit.clamp(0.05, 4.0)
+        } else {
+            // 经典看图王体验：小图默认按 1:1 清晰显示，大图自动缩小适应窗口
+            fit.min(1.0).max(0.01)
+        }
+    }
+
+    fn compute_fit_width_zoom(&self, canvas_size: Vec2) -> f32 {
+        let Some(img_sz) = self.effective_image_size() else {
+            return 1.0;
+        };
+        if img_sz.x <= 0.0 {
+            return 1.0;
+        }
+        let avail_w = (canvas_size.x - 32.0).max(64.0);
+        (avail_w / img_sz.x).clamp(0.05, 8.0)
+    }
+
+    fn align_pan_to_top(&mut self, canvas_rect: Rect) {
+        let Some(eff_sz) = self.effective_image_size() else {
+            self.pan = Vec2::ZERO;
+            return;
+        };
+        let draw_h = eff_sz.y * self.zoom;
+        self.pan.x = 0.0;
+        if draw_h > canvas_rect.height() {
+            // 将页面顶部对齐到顶部信息栏下方一点的位置
+            self.pan.y = (draw_h - canvas_rect.height()) * 0.5 + 38.0;
+        } else {
+            self.pan.y = 0.0;
+        }
+    }
+
+    fn set_fit_width(&mut self, canvas_rect: Rect) {
+        if !self.has_active_content() {
+            return;
+        }
+        self.fit_mode = FitMode::FitWidth;
+        self.zoom = self.compute_fit_width_zoom(canvas_rect.size());
+        self.align_pan_to_top(canvas_rect);
+        if let Some(session) = &mut self.pdf {
+            session.last_zoom_change = Instant::now();
+        }
+        self.set_toast("适合宽度");
+    }
+
+    fn set_fit_window(&mut self) {
+        self.fit_mode = FitMode::FitWindow;
+        self.pan = Vec2::ZERO;
+        if let Some(session) = &mut self.pdf {
+            session.last_zoom_change = Instant::now();
+        }
+        self.set_toast("适应窗口");
     }
 
     fn zoom_at(&mut self, new_zoom: f32, anchor: Pos2, canvas_rect: Rect) {
-        let clamped = new_zoom.clamp(0.02, 32.0);
+        let max_zoom = if self.is_pdf_mode() { 12.0 } else { 32.0 };
+        let clamped = new_zoom.clamp(0.02, max_zoom);
         let old_zoom = self.zoom.max(0.001);
         let ratio = clamped / old_zoom;
         let offset = anchor - canvas_rect.center();
         self.pan = offset - (offset - self.pan) * ratio;
         self.zoom = clamped;
-        self.fit_mode = false;
+        self.fit_mode = FitMode::Free;
+        if let Some(session) = &mut self.pdf {
+            session.last_zoom_change = Instant::now();
+        }
     }
 
     fn toggle_100_or_fit(&mut self, anchor: Pos2, canvas_rect: Rect) {
-        if self.fit_mode || (self.zoom - 1.0).abs() > 0.03 {
+        if self.fit_mode != FitMode::Free || (self.zoom - 1.0).abs() > 0.03 {
             self.zoom_at(1.0, anchor, canvas_rect);
             self.set_toast("100% 原始尺寸");
         } else {
-            self.fit_mode = true;
-            self.pan = Vec2::ZERO;
-            self.set_toast("适应窗口");
+            self.set_fit_window();
+        }
+    }
+
+    fn scroll_vertical(&mut self, ctx: &egui::Context, canvas_rect: Rect, delta_y: f32) {
+        let Some(eff_sz) = self.effective_image_size() else {
+            return;
+        };
+        let draw_h = eff_sz.y * self.zoom;
+        if draw_h <= canvas_rect.height() + 4.0 {
+            if self.is_pdf_mode() {
+                if delta_y < 0.0 {
+                    self.step_item(ctx, 1);
+                } else if delta_y > 0.0 {
+                    self.step_item(ctx, -1);
+                }
+            }
+            return;
+        }
+
+        let max_pan_y = (draw_h - canvas_rect.height()) * 0.5 + 38.0;
+        let min_pan_y = -((draw_h - canvas_rect.height()) * 0.5 + 24.0);
+        let prev = self.pan.y;
+        let next = (prev + delta_y).clamp(min_pan_y, max_pan_y);
+
+        if self.is_pdf_mode() && (next - prev).abs() < 0.5 {
+            // 已到达页顶/页底，再次按方向键自动翻页
+            if delta_y < 0.0 {
+                self.step_item(ctx, 1);
+            } else if delta_y > 0.0 {
+                self.step_item(ctx, -1);
+            }
+        } else {
+            self.pan.y = next;
         }
     }
 
     fn copy_to_clipboard(&mut self) {
-        let Some(act) = &self.active else {
-            return;
-        };
-        let Some(frame) = act.image.frames.get(act.frame_idx) else {
-            return;
-        };
+        let (width, height, rgba, label): (usize, usize, &[u8], String) =
+            if let Some(session) = &self.pdf {
+                let Some(act) = &session.active_page else {
+                    return;
+                };
+                (
+                    act.page.width as usize,
+                    act.page.height as usize,
+                    &act.page.rgba,
+                    format!(
+                        "已复制第 {} 页图像 ({}×{})",
+                        act.page_index + 1,
+                        act.page.width,
+                        act.page.height
+                    ),
+                )
+            } else if let Some(act) = &self.active {
+                let Some(frame) = act.image.frames.get(act.frame_idx) else {
+                    return;
+                };
+                (
+                    frame.width as usize,
+                    frame.height as usize,
+                    &frame.rgba,
+                    "已复制图片到剪贴板".to_string(),
+                )
+            } else {
+                return;
+            };
+
         match arboard::Clipboard::new() {
             Ok(mut cb) => {
                 let data = arboard::ImageData {
-                    width: frame.width as usize,
-                    height: frame.height as usize,
-                    bytes: Cow::Borrowed(&frame.rgba),
+                    width,
+                    height,
+                    bytes: Cow::Borrowed(rgba),
                 };
                 match cb.set_image(data) {
-                    Ok(()) => self.set_toast("已复制图片到剪贴板"),
+                    Ok(()) => self.set_toast(label),
                     Err(e) => self.set_toast(format!("复制失败: {}", e)),
                 }
             }
@@ -285,6 +716,12 @@ impl FastViewApp {
     }
 
     fn delete_current_to_trash(&mut self, ctx: &egui::Context) {
+        if self.pdf.is_some() {
+            // PDF 整本删除前二次确认，防误触
+            self.confirm_delete_pdf = true;
+            return;
+        }
+
         let Some(cur) = self.list.current().cloned() else {
             return;
         };
@@ -303,8 +740,29 @@ impl FastViewApp {
         }
     }
 
+    fn execute_delete_pdf(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pdf.as_ref().map(|s| s.path.clone()) else {
+            self.confirm_delete_pdf = false;
+            return;
+        };
+        self.close_pdf();
+        match trash::delete(&path) {
+            Ok(()) => {
+                ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+                self.set_toast(format!(
+                    "已将 PDF 移入回收站: {}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                ));
+            }
+            Err(e) => {
+                self.set_toast(format!("删除失败: {}", e));
+                self.open_pdf(ctx, &path, None, None);
+            }
+        }
+    }
+
     fn reveal_in_explorer(&mut self) {
-        let Some(cur) = self.list.current() else {
+        let Some(cur) = self.current_file_path().cloned() else {
             return;
         };
         let _ = std::process::Command::new("explorer.exe")
@@ -318,8 +776,38 @@ impl FastViewApp {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
     }
 
+    fn maybe_upgrade_pdf_dpi(&mut self, ctx: &egui::Context) {
+        let Some(session) = &self.pdf else {
+            return;
+        };
+        let Some(act) = &session.active_page else {
+            return;
+        };
+        if act.page_index != session.page_index {
+            return;
+        }
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let on_screen_max = (act.page.logical_w.max(act.page.logical_h) * self.zoom * ppp).ceil() as u32;
+        let desired = quantize_render_dim(on_screen_max);
+
+        if desired > act.page.quality_dim {
+            let elapsed = session.last_zoom_change.elapsed();
+            if elapsed >= Duration::from_millis(120) {
+                self.pdf_engine.request_page(
+                    session.doc_id,
+                    session.page_index,
+                    desired,
+                    session.nav_gen,
+                    true,
+                );
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(130).saturating_sub(elapsed));
+            }
+        }
+    }
+
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
-        // 1. 拖放文件/文件夹进窗口直接打开
+        // 1. 拖放文件/文件夹进窗口直接打开（支持图片、文件夹与 PDF）
         let dropped: Option<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -335,7 +823,16 @@ impl FastViewApp {
             self.last_mouse_move = Instant::now();
         }
 
-        // 2. 鼠标侧键翻页（后退=上一张，前进=下一张）
+        // 存在弹窗或文本输入焦点时暂停全局单键快捷键
+        if self.pdf_password.is_some()
+            || self.page_jump_open
+            || self.confirm_delete_pdf
+            || ctx.wants_keyboard_input()
+        {
+            return;
+        }
+
+        // 2. 鼠标侧键翻页（后退=上一张/页，前进=下一张/页）
         let (side_back, side_fwd) = ctx.input(|i| {
             (
                 i.pointer.button_clicked(PointerButton::Extra1),
@@ -343,19 +840,21 @@ impl FastViewApp {
             )
         });
         if side_back {
-            self.step_image(ctx, -1);
+            self.step_item(ctx, -1);
         } else if side_fwd {
-            self.step_image(ctx, 1);
+            self.step_item(ctx, 1);
         }
 
-        // 3. 键盘快捷键（2345 看图王经典手感）
+        // 3. 键盘快捷键（经典看图王手感 + PDF 快捷翻页/跳页/适宽）
         let mut actions: Vec<&'static str> = Vec::new();
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl;
             if i.key_pressed(Key::Escape) {
                 actions.push("esc");
             }
-            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::D) || i.key_pressed(Key::PageDown)
+            if i.key_pressed(Key::ArrowRight)
+                || i.key_pressed(Key::D)
+                || i.key_pressed(Key::PageDown)
             {
                 if ctrl && i.key_pressed(Key::ArrowRight) {
                     actions.push("rot_cw");
@@ -363,18 +862,31 @@ impl FastViewApp {
                     actions.push("next");
                 }
             }
-            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::A) || i.key_pressed(Key::PageUp) {
+            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::A) || i.key_pressed(Key::PageUp)
+            {
                 if ctrl && i.key_pressed(Key::ArrowLeft) {
                     actions.push("rot_ccw");
                 } else {
                     actions.push("prev");
                 }
             }
+            if i.key_pressed(Key::ArrowDown) {
+                actions.push("scroll_down");
+            }
+            if i.key_pressed(Key::ArrowUp) {
+                actions.push("scroll_up");
+            }
             if i.key_pressed(Key::Home) {
                 actions.push("first");
             }
             if i.key_pressed(Key::End) {
                 actions.push("last");
+            }
+            if i.key_pressed(Key::G) {
+                actions.push("goto_page");
+            }
+            if i.key_pressed(Key::W) {
+                actions.push("fit_width");
             }
             if i.key_pressed(Key::R) {
                 actions.push("rot_cw");
@@ -441,19 +953,42 @@ impl FastViewApp {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
-                "next" => self.step_image(ctx, 1),
-                "prev" => self.step_image(ctx, -1),
+                "next" => self.step_item(ctx, 1),
+                "prev" => self.step_item(ctx, -1),
+                "scroll_down" => self.scroll_vertical(ctx, canvas_rect, -140.0),
+                "scroll_up" => self.scroll_vertical(ctx, canvas_rect, 140.0),
                 "first" => {
-                    if self.list.jump_to(0) {
+                    if self.is_pdf_mode() {
+                        self.jump_pdf_page(ctx, 1);
+                    } else if self.list.jump_to(0) {
                         self.on_selection_changed(ctx, true);
                     }
                 }
                 "last" => {
-                    let last = self.list.len().saturating_sub(1);
-                    if self.list.jump_to(last) {
-                        self.on_selection_changed(ctx, true);
+                    if let Some(count) = self
+                        .pdf
+                        .as_ref()
+                        .and_then(|s| s.info.as_ref())
+                        .map(|i| i.page_count)
+                    {
+                        self.jump_pdf_page(ctx, count);
+                    } else {
+                        let last = self.list.len().saturating_sub(1);
+                        if self.list.jump_to(last) {
+                            self.on_selection_changed(ctx, true);
+                        }
                     }
                 }
+                "goto_page" => {
+                    if let Some(session) = &self.pdf {
+                        if session.info.is_some() {
+                            self.page_jump_open = true;
+                            self.page_jump_input = (session.page_index + 1).to_string();
+                            self.page_jump_focus = true;
+                        }
+                    }
+                }
+                "fit_width" => self.set_fit_width(canvas_rect),
                 "rot_cw" => {
                     self.rotation_steps = (self.rotation_steps + 1) % 4;
                     self.set_toast(format!("顺时针旋转 {}°", self.rotation_steps as u16 * 90));
@@ -478,25 +1013,23 @@ impl FastViewApp {
                     self.set_toast(format!("背景切换: {}", self.bg_mode.label()));
                 }
                 "space" => {
-                    if let Some(a) = &mut self.active {
+                    if self.is_pdf_mode() {
+                        self.step_item(ctx, 1);
+                    } else if let Some(a) = &mut self.active {
                         if a.image.is_animated() {
                             a.paused = !a.paused;
                             let paused = a.paused;
                             self.set_toast(if paused { "动图已暂停" } else { "动图继续播放" });
                         } else {
-                            self.step_image(ctx, 1);
+                            self.step_item(ctx, 1);
                         }
                     }
                 }
                 "zoom_100" => {
                     self.zoom_at(1.0, canvas_rect.center(), canvas_rect);
-                    self.set_toast("100% 原图");
+                    self.set_toast("100% 原始尺寸");
                 }
-                "zoom_fit" => {
-                    self.fit_mode = true;
-                    self.pan = Vec2::ZERO;
-                    self.set_toast("适应窗口");
-                }
+                "zoom_fit" => self.set_fit_window(),
                 "zoom_in" => {
                     self.zoom_at(self.zoom * 1.25, canvas_rect.center(), canvas_rect);
                 }
@@ -506,11 +1039,19 @@ impl FastViewApp {
                 "delete" => self.delete_current_to_trash(ctx),
                 "explorer" => self.reveal_in_explorer(),
                 "reload" => {
-                    self.cache.clear_all();
-                    self.thumb_textures.clear();
-                    self.list.rescan();
-                    self.on_selection_changed(ctx, false);
-                    self.set_toast("已刷新目录与缓存");
+                    if let Some(session) = &self.pdf {
+                        let path = session.path.clone();
+                        let page = session.page_index;
+                        let pwd = session.password.clone();
+                        self.open_pdf(ctx, &path, pwd, Some(page));
+                        self.set_toast("已重新加载 PDF 文档");
+                    } else {
+                        self.cache.clear_all();
+                        self.thumb_textures.clear();
+                        self.list.rescan();
+                        self.on_selection_changed(ctx, false);
+                        self.set_toast("已刷新目录与缓存");
+                    }
                 }
                 "copy" => self.copy_to_clipboard(),
                 "open" => self.open_file_dialog(ctx),
@@ -552,7 +1093,6 @@ impl FastViewApp {
         if let Some(tex) = &self.checker_tex {
             return tex.clone();
         }
-        // 32x32 高清透明背景棋盘格纹理（GPU Repeat 平铺）
         let mut pixels = vec![0u8; 32 * 32 * 4];
         for y in 0..32 {
             for x in 0..32 {
@@ -602,62 +1142,84 @@ impl FastViewApp {
         self.draw_background(ui, ctx, canvas_rect);
 
         let resp = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
+        let has_content = self.has_active_content();
 
         // 处理拖拽平移
-        if resp.dragged_by(PointerButton::Primary) && self.active.is_some() {
+        if resp.dragged_by(PointerButton::Primary) && has_content {
             self.pan += resp.drag_delta();
-            self.fit_mode = false;
+            if self.fit_mode == FitMode::FitWindow {
+                self.fit_mode = FitMode::Free;
+            }
         }
 
         // 双击画布：切换 1:1 原图 / 适应窗口
-        if resp.double_clicked_by(PointerButton::Primary) && self.active.is_some() {
+        if resp.double_clicked_by(PointerButton::Primary) && has_content {
             let anchor = resp.interact_pointer_pos().unwrap_or(canvas_rect.center());
             self.toggle_100_or_fit(anchor, canvas_rect);
         }
 
-        // 滚轮缩放或切图（仅当鼠标在画布上时生效）
+        // 滚轮缩放 / 翻页 / Shift+滚轮垂直滚动（仅当鼠标在画布上时生效）
         if resp.hovered() {
-            let (scroll_y, ctrl, pointer_pos) = ctx.input(|i| {
+            let (scroll_y, ctrl, shift, pointer_pos) = ctx.input(|i| {
                 (
                     i.smooth_scroll_delta.y,
                     i.modifiers.ctrl,
+                    i.modifiers.shift,
                     i.pointer.hover_pos(),
                 )
             });
             if scroll_y.abs() > 0.1 {
-                let do_zoom = match self.wheel_mode {
-                    WheelMode::Zoom => !ctrl,
-                    WheelMode::Navigate => ctrl,
-                };
-                if do_zoom && self.active.is_some() {
-                    let factor = (1.0022_f32).powf(scroll_y).clamp(0.7, 1.45);
-                    let anchor = pointer_pos.unwrap_or(canvas_rect.center());
-                    self.zoom_at(self.zoom * factor, anchor, canvas_rect);
-                } else if !do_zoom && !self.list.is_empty() {
-                    if scroll_y < -4.0 {
-                        self.step_image(ctx, 1);
-                    } else if scroll_y > 4.0 {
-                        self.step_image(ctx, -1);
+                if shift && has_content {
+                    self.scroll_vertical(ctx, canvas_rect, scroll_y * 1.4);
+                } else {
+                    let do_zoom = match self.wheel_mode {
+                        WheelMode::Zoom => !ctrl,
+                        WheelMode::Navigate => ctrl,
+                    };
+                    if do_zoom && has_content {
+                        let factor = (1.0022_f32).powf(scroll_y).clamp(0.7, 1.45);
+                        let anchor = pointer_pos.unwrap_or(canvas_rect.center());
+                        self.zoom_at(self.zoom * factor, anchor, canvas_rect);
+                    } else if !do_zoom && self.item_count() > 0 {
+                        if scroll_y < -4.0 {
+                            self.step_item(ctx, 1);
+                        } else if scroll_y > 4.0 {
+                            self.step_item(ctx, -1);
+                        }
                     }
                 }
             }
         }
 
         // 右键上下文菜单
+        let is_pdf = self.is_pdf_mode();
         resp.context_menu(|ui| {
-            if ui.button("打开图片... (Ctrl+O)").clicked() {
+            if ui.button("打开图片 / PDF... (Ctrl+O)").clicked() {
                 self.open_file_dialog(ctx);
                 ui.close_menu();
             }
-            if self.active.is_some() {
+            if has_content {
                 ui.separator();
+                if is_pdf {
+                    if ui.button("跳转到指定页... (G)").clicked() {
+                        if let Some(s) = &self.pdf {
+                            self.page_jump_open = true;
+                            self.page_jump_input = (s.page_index + 1).to_string();
+                            self.page_jump_focus = true;
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("适合宽度 (W)").clicked() {
+                        self.set_fit_width(canvas_rect);
+                        ui.close_menu();
+                    }
+                }
                 if ui.button("1:1 原始尺寸 (1)").clicked() {
                     self.zoom_at(1.0, canvas_rect.center(), canvas_rect);
                     ui.close_menu();
                 }
                 if ui.button("适应窗口 (0)").clicked() {
-                    self.fit_mode = true;
-                    self.pan = Vec2::ZERO;
+                    self.set_fit_window();
                     ui.close_menu();
                 }
                 if ui.button("↻ 顺时针旋转 90° (R)").clicked() {
@@ -669,7 +1231,12 @@ impl FastViewApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("复制图片到剪贴板 (Ctrl+C)").clicked() {
+                let copy_lbl = if is_pdf {
+                    "复制当前页图像 (Ctrl+C)"
+                } else {
+                    "复制图片到剪贴板 (Ctrl+C)"
+                };
+                if ui.button(copy_lbl).clicked() {
                     self.copy_to_clipboard();
                     ui.close_menu();
                 }
@@ -677,17 +1244,29 @@ impl FastViewApp {
                     self.reveal_in_explorer();
                     ui.close_menu();
                 }
-                if ui.button("图片与 EXIF 信息 (I)").clicked() {
+                let info_lbl = if is_pdf {
+                    "PDF 文档信息 (I)"
+                } else {
+                    "图片与 EXIF 信息 (I)"
+                };
+                if ui.button(info_lbl).clicked() {
                     self.show_info = !self.show_info;
                     ui.close_menu();
                 }
-                if ui.button("底部缩略图栏 (T)").clicked() {
+                let thumb_lbl = if is_pdf {
+                    "页面缩略图栏 (T)"
+                } else {
+                    "底部缩略图栏 (T)"
+                };
+                if ui.button(thumb_lbl).clicked() {
                     self.show_thumbs = !self.show_thumbs;
                     ui.close_menu();
                 }
                 ui.separator();
                 if ui
-                    .button(RichText::new("移入回收站 (Del)").color(Color32::from_rgb(245, 110, 110)))
+                    .button(
+                        RichText::new("移入回收站 (Del)").color(Color32::from_rgb(245, 110, 110)),
+                    )
                     .clicked()
                 {
                     self.delete_current_to_trash(ctx);
@@ -696,54 +1275,92 @@ impl FastViewApp {
             }
         });
 
-        // 计算适应窗口缩放
-        if self.fit_mode {
-            self.zoom = self.compute_fit_zoom(canvas_rect.size());
-            self.pan = Vec2::ZERO;
+        // 计算适应窗口 / 适合宽度缩放
+        match self.fit_mode {
+            FitMode::FitWindow => {
+                self.zoom = self.compute_fit_zoom(canvas_rect.size());
+                self.pan = Vec2::ZERO;
+            }
+            FitMode::FitWidth => {
+                self.zoom = self.compute_fit_width_zoom(canvas_rect.size());
+                self.pan.x = 0.0;
+            }
+            FitMode::Free => {}
         }
 
-        // 渲染主图或空态/加载态
-        if let Some(act) = &self.active {
-            if let Some(tex) = act.textures.get(act.frame_idx) {
-                let eff_sz = self.effective_image_size().unwrap_or(tex.size_vec2());
-                let draw_sz = eff_sz * self.zoom;
-                let img_rect = Rect::from_center_size(canvas_rect.center() + self.pan, draw_sz);
+        // PDF 翻页后若处于放大/适宽状态，自动对齐到新页面顶部
+        if let Some(session) = &mut self.pdf {
+            if session.pending_align_top && session.active_page.is_some() {
+                session.pending_align_top = false;
+                if self.fit_mode != FitMode::FitWindow {
+                    self.align_pan_to_top(canvas_rect);
+                }
+            }
+        }
 
-                // GPU Mesh 直接旋转/翻转渲染（零 CPU 拷贝！）
-                draw_transformed_texture(
-                    ui.painter(),
-                    tex.id(),
+        // 渲染主图 / PDF 页或空态/加载态
+        if let Some((tex_id, eff_sz)) = self.active_texture_and_logical_size() {
+            let draw_sz = eff_sz * self.zoom;
+            let img_rect = Rect::from_center_size(canvas_rect.center() + self.pan, draw_sz);
+
+            // PDF 模式添加柔和纸张投影边框，视觉层次更清晰
+            if self.is_pdf_mode() {
+                ui.painter().rect_filled(
+                    img_rect.expand(1.5).translate(Vec2::new(0.0, 4.0)),
+                    3.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+                );
+            }
+
+            // GPU Mesh 直接旋转/翻转渲染（零 CPU 拷贝！）
+            draw_transformed_texture(
+                ui.painter(),
+                tex_id,
+                img_rect,
+                self.rotation_steps,
+                self.flip_h,
+                self.flip_v,
+            );
+
+            // 鸟瞰小地图（放大超过画布时自动显示在右下角）
+            if img_rect.width() > canvas_rect.width() + 20.0
+                || img_rect.height() > canvas_rect.height() + 20.0
+            {
+                draw_minimap(
+                    ui,
+                    tex_id,
+                    eff_sz,
                     img_rect,
+                    canvas_rect,
                     self.rotation_steps,
                     self.flip_h,
                     self.flip_v,
+                    &mut self.pan,
+                    self.show_thumbs,
                 );
-
-                // 鸟瞰小地图（放大超过画布时自动显示在右下角，经典 2345 体验！）
-                if img_rect.width() > canvas_rect.width() + 20.0
-                    || img_rect.height() > canvas_rect.height() + 20.0
-                {
-                    draw_minimap(
-                        ui,
-                        tex.id(),
-                        eff_sz,
-                        img_rect,
-                        canvas_rect,
-                        self.rotation_steps,
-                        self.flip_h,
-                        self.flip_v,
-                        &mut self.pan,
-                        self.show_thumbs,
-                    );
-                }
             }
         } else if let Some(err) = &self.last_error {
+            let heading = if self.is_pdf_mode() {
+                "无法打开 PDF 文档"
+            } else {
+                "无法显示图片"
+            };
             ui.painter().text(
                 canvas_rect.center(),
                 Align2::CENTER_CENTER,
-                format!("无法显示图片\n{}", err),
+                format!("{}\n{}", heading, err),
                 FontId::proportional(16.0),
                 Color32::from_rgb(240, 120, 120),
+            );
+        } else if self.pdf_password.is_some() {
+            // 密码弹窗正在显示时保持干净背景
+        } else if self.pdf.is_some() {
+            ui.painter().text(
+                canvas_rect.center(),
+                Align2::CENTER_CENTER,
+                "正在渲染 PDF 页面...",
+                FontId::proportional(16.0),
+                Color32::from_rgb(170, 175, 185),
             );
         } else if !self.list.is_empty() {
             ui.painter().text(
@@ -763,7 +1380,8 @@ impl FastViewApp {
     fn draw_welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
         let mut open_clicked = false;
         ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(Rect::from_center_size(rect.center(), Vec2::new(420.0, 220.0))),
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_center_size(rect.center(), Vec2::new(470.0, 236.0))),
             |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
@@ -775,33 +1393,37 @@ impl FastViewApp {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("把任意图片或文件夹拖到这里，或点击打开")
+                        RichText::new("把任意图片、PDF 文档或文件夹拖到这里，或点击打开")
                             .size(14.0)
                             .color(Color32::from_rgb(155, 162, 176)),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("支持 JPG / PNG / WebP(动图) / GIF / BMP / TIFF / SVG / ICO / QOI")
-                            .size(12.0)
-                            .color(Color32::from_rgb(115, 122, 136)),
+                        RichText::new(
+                            "支持 JPG / PNG / WebP(动图) / GIF / BMP / TIFF / SVG / PDF(多页文档)",
+                        )
+                        .size(12.0)
+                        .color(Color32::from_rgb(115, 122, 136)),
                     );
                     ui.add_space(22.0);
                     let btn = egui::Button::new(
-                        RichText::new("打开图片 (Ctrl+O)")
+                        RichText::new("打开图片 / PDF (Ctrl+O)")
                             .size(15.0)
                             .color(Color32::WHITE),
                     )
                     .fill(Color32::from_rgb(48, 120, 240))
                     .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(190.0, 40.0));
+                    .min_size(Vec2::new(210.0, 40.0));
                     if ui.add(btn).clicked() {
                         open_clicked = true;
                     }
                     ui.add_space(14.0);
                     ui.label(
-                        RichText::new("滚轮缩放 · ←/→ 切图 · R 旋转 · F 全屏 · Del 回收站 · Esc 退出")
-                            .size(11.5)
-                            .color(Color32::from_rgb(105, 112, 126)),
+                        RichText::new(
+                            "滚轮缩放 · ←/→ 切图翻页 · W 适宽 · G 跳页 · R 旋转 · F 全屏 · Esc 退出",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(105, 112, 126)),
                     );
                 });
             },
@@ -812,57 +1434,93 @@ impl FastViewApp {
     }
 
     fn draw_overlays(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
-        let hud_visible = self.active.is_none()
+        let has_content = self.has_active_content();
+        let hud_visible = !has_content
             || self.show_info
             || self.show_thumbs
+            || self.page_jump_open
             || self.last_mouse_move.elapsed() < Duration::from_millis(2400);
 
-        if hud_visible && self.active.is_some() {
-            // 约 2.5s 后触发一次淡出重绘
-            let rem = Duration::from_millis(2500)
-                .saturating_sub(self.last_mouse_move.elapsed());
-            if !rem.is_zero() && !self.show_info && !self.show_thumbs {
+        if hud_visible && has_content {
+            let rem = Duration::from_millis(2500).saturating_sub(self.last_mouse_move.elapsed());
+            if !rem.is_zero() && !self.show_info && !self.show_thumbs && !self.page_jump_open {
                 ctx.request_repaint_after(rem);
             }
         }
 
         // 1. 顶部极细半透明信息栏
-        if hud_visible && !self.list.is_empty() {
-            let cur_name = self
-                .list
-                .current()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let meta_text = if let Some(act) = &self.active {
-                let m = &act.image.meta;
-                let anim = if act.image.is_animated() {
-                    format!(" · 帧 {}/{}", act.frame_idx + 1, act.image.frames.len())
+        let has_top_target = self.pdf.is_some() || !self.list.is_empty();
+        if hud_visible && has_top_target {
+            let (badge, counter_text, cur_name, meta_text) = if let Some(session) = &self.pdf {
+                let name = session
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("PDF")
+                    .to_string();
+                let counter = if let Some(info) = &session.info {
+                    format!("第 {}/{} 页", session.page_index + 1, info.page_count)
                 } else {
-                    String::new()
+                    "加载中".to_string()
                 };
-                format!(
-                    "{}×{} · {} · {}{} · {:.0}%",
-                    m.orig_width,
-                    m.orig_height,
-                    m.format_name,
-                    m.human_size(),
-                    anim,
-                    self.zoom * 100.0
-                )
+                let meta = match (&session.info, &session.active_page) {
+                    (Some(info), Some(act)) => {
+                        let mm_w = act.page.logical_w * 25.4 / 96.0;
+                        let mm_h = act.page.logical_h * 25.4 / 96.0;
+                        let paper = detect_paper_label(mm_w, mm_h)
+                            .map(|n| format!("{} · ", n))
+                            .unwrap_or_default();
+                        format!(
+                            "{}{:.0}×{:.0} mm · {:.0} DPI · {} · {:.0}%",
+                            paper,
+                            mm_w,
+                            mm_h,
+                            act.page.dpi,
+                            format_bytes(info.file_size),
+                            self.zoom * 100.0
+                        )
+                    }
+                    (Some(info), None) => format!("渲染中... · {}", format_bytes(info.file_size)),
+                    _ => "解析 PDF 中...".to_string(),
+                };
+                (Some("PDF"), counter, name, meta)
             } else {
-                "加载中...".to_string()
+                let cur_name = self
+                    .list
+                    .current()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let counter = format!("{}/{}", self.list.index + 1, self.list.len());
+                let meta = if let Some(act) = &self.active {
+                    let m = &act.image.meta;
+                    let anim = if act.image.is_animated() {
+                        format!(" · 帧 {}/{}", act.frame_idx + 1, act.image.frames.len())
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}×{} · {} · {}{} · {:.0}%",
+                        m.orig_width,
+                        m.orig_height,
+                        m.format_name,
+                        m.human_size(),
+                        anim,
+                        self.zoom * 100.0
+                    )
+                } else {
+                    "加载中...".to_string()
+                };
+                (None, counter, cur_name, meta)
             };
 
             egui::Area::new(egui::Id::new("fv_top_bar"))
                 .fixed_pos(Pos2::new(canvas_rect.left(), canvas_rect.top()))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let bar_rect = Rect::from_min_size(
-                        canvas_rect.min,
-                        Vec2::new(canvas_rect.width(), 34.0),
-                    );
+                    let bar_rect =
+                        Rect::from_min_size(canvas_rect.min, Vec2::new(canvas_rect.width(), 34.0));
                     ui.painter().rect_filled(
                         bar_rect,
                         0.0,
@@ -872,15 +1530,26 @@ impl FastViewApp {
                         egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(14.0, 0.0))),
                         |ui| {
                             ui.horizontal_centered(|ui| {
+                                if let Some(b) = badge {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(218, 68, 83))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(b)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                }
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{}/{}",
-                                        self.list.index + 1,
-                                        self.list.len()
-                                    ))
-                                    .size(12.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(100, 175, 255)),
+                                    RichText::new(&counter_text)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(100, 175, 255)),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
@@ -890,7 +1559,7 @@ impl FastViewApp {
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new(meta_text)
+                                        RichText::new(&meta_text)
                                             .size(12.0)
                                             .color(Color32::from_rgb(175, 182, 196)),
                                     );
@@ -902,7 +1571,8 @@ impl FastViewApp {
         }
 
         // 2. 左右悬浮翻页箭头（鼠标靠近屏幕左右边缘时出现）
-        if self.list.len() > 1 {
+        let total_items = self.item_count();
+        if total_items > 1 {
             let hover_pos = ctx.input(|i| i.pointer.hover_pos());
             let near_left = hover_pos
                 .map(|p| p.x < canvas_rect.left() + 110.0)
@@ -910,49 +1580,67 @@ impl FastViewApp {
             let near_right = hover_pos
                 .map(|p| p.x > canvas_rect.right() - 110.0)
                 .unwrap_or(false);
+            let is_pdf = self.is_pdf_mode();
 
             if near_left {
                 let mut go_prev = false;
                 egui::Area::new(egui::Id::new("fv_nav_left"))
-                    .fixed_pos(Pos2::new(canvas_rect.left() + 16.0, canvas_rect.center().y - 26.0))
+                    .fixed_pos(Pos2::new(
+                        canvas_rect.left() + 16.0,
+                        canvas_rect.center().y - 26.0,
+                    ))
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
-                        let btn = egui::Button::new(RichText::new("◀").size(22.0).color(Color32::WHITE))
-                            .fill(Color32::from_rgba_unmultiplied(20, 22, 28, 175))
-                            .corner_radius(CornerRadius::same(26))
-                            .min_size(Vec2::new(46.0, 52.0));
-                        if ui.add(btn).on_hover_text("上一张 (←)").clicked() {
+                        let btn =
+                            egui::Button::new(RichText::new("◀").size(22.0).color(Color32::WHITE))
+                                .fill(Color32::from_rgba_unmultiplied(20, 22, 28, 175))
+                                .corner_radius(CornerRadius::same(26))
+                                .min_size(Vec2::new(46.0, 52.0));
+                        let tip = if is_pdf { "上一页 (← / PgUp)" } else { "上一张 (←)" };
+                        if ui.add(btn).on_hover_text(tip).clicked() {
                             go_prev = true;
                         }
                     });
                 if go_prev {
-                    self.step_image(ctx, -1);
+                    self.step_item(ctx, -1);
                 }
             }
 
             if near_right {
                 let mut go_next = false;
                 egui::Area::new(egui::Id::new("fv_nav_right"))
-                    .fixed_pos(Pos2::new(canvas_rect.right() - 62.0, canvas_rect.center().y - 26.0))
+                    .fixed_pos(Pos2::new(
+                        canvas_rect.right() - 62.0,
+                        canvas_rect.center().y - 26.0,
+                    ))
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
-                        let btn = egui::Button::new(RichText::new("▶").size(22.0).color(Color32::WHITE))
-                            .fill(Color32::from_rgba_unmultiplied(20, 22, 28, 175))
-                            .corner_radius(CornerRadius::same(26))
-                            .min_size(Vec2::new(46.0, 52.0));
-                        if ui.add(btn).on_hover_text("下一张 (→)").clicked() {
+                        let btn =
+                            egui::Button::new(RichText::new("▶").size(22.0).color(Color32::WHITE))
+                                .fill(Color32::from_rgba_unmultiplied(20, 22, 28, 175))
+                                .corner_radius(CornerRadius::same(26))
+                                .min_size(Vec2::new(46.0, 52.0));
+                        let tip = if is_pdf { "下一页 (→ / PgDn)" } else { "下一张 (→)" };
+                        if ui.add(btn).on_hover_text(tip).clicked() {
                             go_next = true;
                         }
                     });
                 if go_next {
-                    self.step_image(ctx, 1);
+                    self.step_item(ctx, 1);
                 }
             }
         }
 
         // 3. 底部悬浮工具胶囊（自动淡出）
-        if hud_visible && self.active.is_some() {
+        if hud_visible && has_content {
             let bottom_offset = if self.show_thumbs { 112.0 } else { 18.0 };
+            let is_pdf = self.is_pdf_mode();
+            let pdf_page_label = self.pdf.as_ref().and_then(|s| {
+                s.info
+                    .as_ref()
+                    .map(|i| format!("{}/{}", s.page_index + 1, i.page_count))
+            });
+
             let mut cmd_prev = false;
             let mut cmd_next = false;
             let mut cmd_open = false;
@@ -960,6 +1648,8 @@ impl FastViewApp {
             let mut cmd_trash = false;
             let mut cmd_explorer = false;
             let mut cmd_fullscreen = false;
+            let mut cmd_fit_width = false;
+            let mut cmd_toggle_jump = false;
 
             egui::Area::new(egui::Id::new("fv_bottom_toolbar"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom_offset))
@@ -967,16 +1657,33 @@ impl FastViewApp {
                 .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(22, 24, 30, 225))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                        ))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                if tb_btn(ui, "◀", "上一张 (←)").clicked() {
+                                let prev_tip = if is_pdf { "上一页 (←)" } else { "上一张 (←)" };
+                                let next_tip = if is_pdf { "下一页 (→)" } else { "下一张 (→)" };
+                                if tb_btn(ui, "◀", prev_tip).clicked() {
                                     cmd_prev = true;
                                 }
-                                if tb_btn(ui, "▶", "下一张 (→)").clicked() {
+                                if let Some(ref pg_lbl) = pdf_page_label {
+                                    if tb_toggle(
+                                        ui,
+                                        pg_lbl,
+                                        self.page_jump_open,
+                                        "点击输入页码快速跳转 (G)",
+                                    )
+                                    .clicked()
+                                    {
+                                        cmd_toggle_jump = true;
+                                    }
+                                }
+                                if tb_btn(ui, "▶", next_tip).clicked() {
                                     cmd_next = true;
                                 }
                                 ui.separator();
@@ -984,11 +1691,23 @@ impl FastViewApp {
                                     self.zoom_at(self.zoom / 1.25, canvas_rect.center(), canvas_rect);
                                 }
                                 let zoom_lbl = format!("{:.0}%", self.zoom * 100.0);
-                                if tb_btn(ui, &zoom_lbl, "切换 1:1 / 适应窗口 (双击/1/0)").clicked() {
+                                if tb_btn(ui, &zoom_lbl, "切换 1:1 / 适应窗口 (双击/1/0)").clicked()
+                                {
                                     self.toggle_100_or_fit(canvas_rect.center(), canvas_rect);
                                 }
                                 if tb_btn(ui, "＋", "放大 (+)").clicked() {
                                     self.zoom_at(self.zoom * 1.25, canvas_rect.center(), canvas_rect);
+                                }
+                                if is_pdf
+                                    && tb_toggle(
+                                        ui,
+                                        "适宽",
+                                        self.fit_mode == FitMode::FitWidth,
+                                        "适合窗口宽度 (W)",
+                                    )
+                                    .clicked()
+                                {
+                                    cmd_fit_width = true;
                                 }
                                 ui.separator();
                                 if tb_btn(ui, "↺", "逆时针旋转 (L)").clicked() {
@@ -1001,37 +1720,61 @@ impl FastViewApp {
                                     self.flip_h = !self.flip_h;
                                 }
                                 ui.separator();
-                                if tb_toggle(ui, "缩略图", self.show_thumbs, "底部缩略图栏 (T)").clicked() {
+                                let thumb_tip = if is_pdf {
+                                    "页面缩略图栏 (T)"
+                                } else {
+                                    "底部缩略图栏 (T)"
+                                };
+                                if tb_toggle(ui, "缩略图", self.show_thumbs, thumb_tip).clicked() {
                                     self.show_thumbs = !self.show_thumbs;
                                 }
-                                if tb_toggle(ui, "信息", self.show_info, "图片与 EXIF 详情 (I)").clicked() {
+                                let info_tip = if is_pdf {
+                                    "PDF 文档与页面信息 (I)"
+                                } else {
+                                    "图片与 EXIF 详情 (I)"
+                                };
+                                if tb_toggle(ui, "信息", self.show_info, info_tip).clicked() {
                                     self.show_info = !self.show_info;
                                 }
-                                if tb_btn(ui, self.bg_mode.label(), "切换背景色/棋盘格 (B)").clicked() {
+                                if tb_btn(ui, self.bg_mode.label(), "切换背景色/棋盘格 (B)").clicked()
+                                {
                                     self.bg_mode = self.bg_mode.next();
                                 }
-                                let wheel_lbl = match self.wheel_mode {
-                                    WheelMode::Zoom => "滚轮:缩放",
-                                    WheelMode::Navigate => "滚轮:切图",
+                                let wheel_lbl = match (self.wheel_mode, is_pdf) {
+                                    (WheelMode::Zoom, _) => "滚轮:缩放",
+                                    (WheelMode::Navigate, true) => "滚轮:翻页",
+                                    (WheelMode::Navigate, false) => "滚轮:切图",
                                 };
-                                if tb_btn(ui, wheel_lbl, "切换鼠标滚轮行为").clicked() {
+                                if tb_btn(ui, wheel_lbl, "切换鼠标滚轮行为 (Shift+滚轮可上下滚动)")
+                                    .clicked()
+                                {
                                     self.wheel_mode = match self.wheel_mode {
                                         WheelMode::Zoom => WheelMode::Navigate,
                                         WheelMode::Navigate => WheelMode::Zoom,
                                     };
-                                    self.set_toast(match self.wheel_mode {
-                                        WheelMode::Zoom => "滚轮模式: 缩放图片",
-                                        WheelMode::Navigate => "滚轮模式: 切换图片 (Ctrl+滚轮缩放)",
+                                    self.set_toast(match (self.wheel_mode, is_pdf) {
+                                        (WheelMode::Zoom, _) => "滚轮模式: 缩放视图",
+                                        (WheelMode::Navigate, true) => {
+                                            "滚轮模式: PDF 翻页 (Ctrl+滚轮缩放)"
+                                        }
+                                        (WheelMode::Navigate, false) => {
+                                            "滚轮模式: 切换图片 (Ctrl+滚轮缩放)"
+                                        }
                                     });
                                 }
                                 ui.separator();
-                                if tb_btn(ui, "复制", "复制图像到剪贴板 (Ctrl+C)").clicked() {
+                                let copy_tip = if is_pdf {
+                                    "复制当前页高清图像 (Ctrl+C)"
+                                } else {
+                                    "复制图像到剪贴板 (Ctrl+C)"
+                                };
+                                if tb_btn(ui, "复制", copy_tip).clicked() {
                                     cmd_copy = true;
                                 }
                                 if tb_btn(ui, "定位", "在资源管理器中定位 (E)").clicked() {
                                     cmd_explorer = true;
                                 }
-                                if tb_btn(ui, "打开", "打开新图片 (Ctrl+O)").clicked() {
+                                if tb_btn(ui, "打开", "打开图片或 PDF (Ctrl+O)").clicked() {
                                     cmd_open = true;
                                 }
                                 if tb_btn(ui, "全屏", "全屏切换 (F / F11)").clicked() {
@@ -1057,10 +1800,26 @@ impl FastViewApp {
                 });
 
             if cmd_prev {
-                self.step_image(ctx, -1);
+                self.step_item(ctx, -1);
             }
             if cmd_next {
-                self.step_image(ctx, 1);
+                self.step_item(ctx, 1);
+            }
+            if cmd_toggle_jump {
+                if self.page_jump_open {
+                    self.page_jump_open = false;
+                } else if let Some(s) = &self.pdf {
+                    self.page_jump_open = true;
+                    self.page_jump_input = (s.page_index + 1).to_string();
+                    self.page_jump_focus = true;
+                }
+            }
+            if cmd_fit_width {
+                if self.fit_mode == FitMode::FitWidth {
+                    self.set_fit_window();
+                } else {
+                    self.set_fit_width(canvas_rect);
+                }
             }
             if cmd_open {
                 self.open_file_dialog(ctx);
@@ -1079,17 +1838,40 @@ impl FastViewApp {
             }
         }
 
-        // 4. 底部缩略图预览栏（T 键开关，懒加载不拖慢主图）
-        if self.show_thumbs && !self.list.is_empty() {
-            self.draw_thumbnail_strip(ctx, canvas_rect);
+        // 4. 底部缩略图预览栏（T 键开关，同时支持图片列表与 PDF 页面列表）
+        if self.show_thumbs {
+            if self.pdf.is_some() {
+                self.draw_pdf_thumbnail_strip(ctx, canvas_rect);
+            } else if !self.list.is_empty() {
+                self.draw_thumbnail_strip(ctx, canvas_rect);
+            }
         }
 
-        // 5. 右侧半透明 EXIF 与文件信息面板（I 键开关）
+        // 5. 右侧半透明 EXIF / PDF 详情面板（I 键开关）
         if self.show_info {
-            self.draw_info_panel(ctx, canvas_rect);
+            if self.pdf.is_some() {
+                self.draw_pdf_info_panel(ctx, canvas_rect);
+            } else {
+                self.draw_info_panel(ctx, canvas_rect);
+            }
         }
 
-        // 6. 中央上方极简 Toast 提示（1.4 秒自动消失）
+        // 6. PDF 页码快速跳转气泡（G 键或点击页码胶囊）
+        if self.page_jump_open {
+            self.draw_page_jump_popup(ctx);
+        }
+
+        // 7. 加密 PDF 密码输入模态框
+        if self.pdf_password.is_some() {
+            self.draw_pdf_password_modal(ctx);
+        }
+
+        // 8. PDF 删除二次确认模态框
+        if self.confirm_delete_pdf {
+            self.draw_delete_pdf_confirm_modal(ctx);
+        }
+
+        // 9. 中央上方极简 Toast 提示（1.4 秒自动消失）
         if let Some((msg, at)) = &self.toast {
             let elapsed = at.elapsed();
             if elapsed < Duration::from_millis(1400) {
@@ -1110,9 +1892,9 @@ impl FastViewApp {
                             .inner_margin(egui::Margin::symmetric(14, 7))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(msg)
-                                        .size(13.0)
-                                        .color(Color32::from_rgba_unmultiplied(240, 244, 252, alpha)),
+                                    RichText::new(msg).size(13.0).color(
+                                        Color32::from_rgba_unmultiplied(240, 244, 252, alpha),
+                                    ),
                                 );
                             });
                     });
@@ -1120,6 +1902,282 @@ impl FastViewApp {
             } else {
                 self.toast = None;
             }
+        }
+    }
+
+    fn draw_page_jump_popup(&mut self, ctx: &egui::Context) {
+        let Some(page_count) = self
+            .pdf
+            .as_ref()
+            .and_then(|s| s.info.as_ref())
+            .map(|i| i.page_count)
+        else {
+            self.page_jump_open = false;
+            return;
+        };
+
+        let bottom_offset = if self.show_thumbs { 160.0 } else { 66.0 };
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Area::new(egui::Id::new("fv_page_jump"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom_offset))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(22, 25, 33, 245))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(72, 130, 235)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("跳转至第")
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(215, 222, 235)),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.page_jump_input)
+                                    .desired_width(58.0)
+                                    .horizontal_align(Align::Center),
+                            );
+                            if self.page_jump_focus {
+                                resp.request_focus();
+                                self.page_jump_focus = false;
+                            }
+                            ui.label(
+                                RichText::new(format!("/ {} 页", page_count))
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(165, 175, 192)),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("跳转").size(12.5).color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(48, 120, 240))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                submit = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+
+                            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                submit = true;
+                            } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if cancel {
+            self.page_jump_open = false;
+        } else if submit {
+            if let Ok(p) = self.page_jump_input.trim().parse::<u32>() {
+                if p >= 1 && p <= page_count {
+                    self.jump_pdf_page(ctx, p);
+                    self.page_jump_open = false;
+                } else {
+                    self.set_toast(format!("页码范围应为 1 – {}", page_count));
+                }
+            } else {
+                self.set_toast("请输入有效页码数字");
+            }
+        }
+    }
+
+    fn draw_pdf_password_modal(&mut self, ctx: &egui::Context) {
+        let mut submit_pwd: Option<(PathBuf, String)> = None;
+        let mut cancel = false;
+
+        egui::Area::new(egui::Id::new("fv_pdf_password_modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let Some(prompt) = &mut self.pdf_password else {
+                    return;
+                };
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(24, 27, 34, 248))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(110, 165, 255, 110),
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(
+                            RichText::new("此 PDF 文档已加密")
+                                .size(16.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                prompt
+                                    .path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("PDF"),
+                            )
+                            .size(12.5)
+                            .color(Color32::from_rgb(155, 165, 182)),
+                        );
+                        ui.add_space(12.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut prompt.input)
+                                .password(true)
+                                .hint_text("请输入文档打开密码")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if prompt.just_opened {
+                            resp.request_focus();
+                            prompt.just_opened = false;
+                        }
+                        if prompt.wrong_password {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("密码错误，请重新输入")
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(248, 115, 115)),
+                            );
+                        }
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("解锁打开")
+                                                .size(13.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(48, 120, 240))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(86.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    submit_pwd = Some((prompt.path.clone(), prompt.input.clone()));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("取消").size(13.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(66.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
+                        });
+
+                        if ui.input(|i| i.key_pressed(Key::Enter)) {
+                            submit_pwd = Some((prompt.path.clone(), prompt.input.clone()));
+                        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cancel = true;
+                        }
+                    });
+            });
+
+        if cancel {
+            self.close_pdf();
+            ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速看图".to_string()));
+        } else if let Some((path, pwd)) = submit_pwd {
+            self.open_pdf(ctx, &path, Some(pwd), None);
+        }
+    }
+
+    fn draw_delete_pdf_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(name) = self
+            .pdf
+            .as_ref()
+            .and_then(|s| s.path.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+        else {
+            self.confirm_delete_pdf = false;
+            return;
+        };
+
+        let mut do_delete = false;
+        let mut cancel = false;
+
+        egui::Area::new(egui::Id::new("fv_delete_pdf_modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(24, 27, 34, 248))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(245, 110, 110, 140),
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(
+                            RichText::new("移入回收站确认")
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("确定将整份 PDF 文档移入回收站吗？\n{}", name))
+                                .size(13.0)
+                                .color(Color32::from_rgb(200, 208, 220)),
+                        );
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("移入回收站")
+                                                .size(13.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(215, 68, 76))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(92.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_delete = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("取消").size(13.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(66.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
+                        });
+
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cancel = true;
+                        }
+                    });
+            });
+
+        if cancel {
+            self.confirm_delete_pdf = false;
+        } else if do_delete {
+            self.execute_delete_pdf(ctx);
         }
     }
 
@@ -1143,7 +2201,6 @@ impl FastViewApp {
                 ui.allocate_new_ui(
                     egui::UiBuilder::new().max_rect(strip_rect.shrink2(Vec2::new(10.0, 6.0))),
                     |ui| {
-                        // 仅渲染当前图片附近 ±25 张（大目录数千张图也能保持 240fps 零卡顿！）
                         let total = self.list.len();
                         let start = self.list.index.saturating_sub(25);
                         let end = (self.list.index + 26).min(total);
@@ -1169,7 +2226,6 @@ impl FastViewApp {
                                         };
                                         ui.painter().rect_filled(rect, 6.0, bg);
 
-                                        // 懒上传缩略图纹理
                                         if !self.thumb_textures.contains_key(&path) {
                                             if let Some((w, h, rgba)) =
                                                 self.cache.get_or_request_thumb(&path)
@@ -1192,14 +2248,15 @@ impl FastViewApp {
                                             let sz = tex.size_vec2();
                                             let s = (inner.width() / sz.x)
                                                 .min(inner.height() / sz.y);
-                                            let draw_r = Rect::from_center_size(
-                                                inner.center(),
-                                                sz * s,
-                                            );
+                                            let draw_r =
+                                                Rect::from_center_size(inner.center(), sz * s);
                                             ui.painter().image(
                                                 tex.id(),
                                                 draw_r,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Rect::from_min_max(
+                                                    Pos2::ZERO,
+                                                    Pos2::new(1.0, 1.0),
+                                                ),
                                                 Color32::WHITE,
                                             );
                                         } else {
@@ -1216,7 +2273,10 @@ impl FastViewApp {
                                             ui.painter().rect_stroke(
                                                 rect,
                                                 6.0,
-                                                Stroke::new(2.0_f32, Color32::from_rgb(95, 170, 255)),
+                                                Stroke::new(
+                                                    2.0_f32,
+                                                    Color32::from_rgb(95, 170, 255),
+                                                ),
                                                 egui::StrokeKind::Inside,
                                             );
                                         }
@@ -1234,6 +2294,141 @@ impl FastViewApp {
         }
     }
 
+    fn draw_pdf_thumbnail_strip(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let Some((doc_id, cur_page, total_pages)) = self
+            .pdf
+            .as_ref()
+            .and_then(|s| s.info.as_ref().map(|i| (s.doc_id, s.page_index, i.page_count)))
+        else {
+            return;
+        };
+
+        let strip_h = 94.0;
+        let mut clicked_page: Option<u32> = None;
+
+        egui::Area::new(egui::Id::new("fv_pdf_thumb_strip"))
+            .fixed_pos(Pos2::new(canvas_rect.left(), canvas_rect.bottom() - strip_h))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let strip_rect = Rect::from_min_size(
+                    Pos2::new(canvas_rect.left(), canvas_rect.bottom() - strip_h),
+                    Vec2::new(canvas_rect.width(), strip_h),
+                );
+                ui.painter().rect_filled(
+                    strip_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(15, 17, 22, 232),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(strip_rect.shrink2(Vec2::new(10.0, 6.0))),
+                    |ui| {
+                        // 仅懒加载当前页附近 ±25 页缩略图，千页 PDF 照样流畅丝滑
+                        let start = cur_page.saturating_sub(25);
+                        let end = (cur_page + 26).min(total_pages);
+
+                        egui::ScrollArea::horizontal()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    for pg in start..end {
+                                        let selected = pg == cur_page;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(72.0, 78.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.clicked() {
+                                            clicked_page = Some(pg);
+                                        }
+                                        let bg = if selected {
+                                            Color32::from_rgb(45, 95, 195)
+                                        } else {
+                                            Color32::from_rgb(30, 33, 42)
+                                        };
+                                        ui.painter().rect_filled(rect, 6.0, bg);
+
+                                        if let Some(session) = &mut self.pdf {
+                                            if !session.thumb_textures.contains_key(&pg) {
+                                                if let Some((w, h, rgba)) =
+                                                    self.pdf_engine.get_or_request_thumb(doc_id, pg)
+                                                {
+                                                    let ci = ColorImage::from_rgba_unmultiplied(
+                                                        [*w as usize, *h as usize],
+                                                        rgba,
+                                                    );
+                                                    let th = ctx.load_texture(
+                                                        format!("pdf_th_{}_{}", doc_id, pg),
+                                                        ci,
+                                                        TextureOptions::LINEAR,
+                                                    );
+                                                    session.thumb_textures.insert(pg, th);
+                                                }
+                                            }
+                                            if let Some(tex) = session.thumb_textures.get(&pg) {
+                                                let inner = Rect::from_min_max(
+                                                    rect.min + Vec2::new(4.0, 4.0),
+                                                    rect.max - Vec2::new(4.0, 16.0),
+                                                );
+                                                let sz = tex.size_vec2();
+                                                let s = (inner.width() / sz.x)
+                                                    .min(inner.height() / sz.y);
+                                                let draw_r =
+                                                    Rect::from_center_size(inner.center(), sz * s);
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    draw_r,
+                                                    Rect::from_min_max(
+                                                        Pos2::ZERO,
+                                                        Pos2::new(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                ui.painter().text(
+                                                    rect.center() - Vec2::new(0.0, 6.0),
+                                                    Align2::CENTER_CENTER,
+                                                    "...",
+                                                    FontId::proportional(11.0),
+                                                    Color32::from_rgb(130, 136, 150),
+                                                );
+                                            }
+                                        }
+
+                                        // 底部页码角标
+                                        ui.painter().text(
+                                            Pos2::new(rect.center().x, rect.bottom() - 8.5),
+                                            Align2::CENTER_CENTER,
+                                            format!("{}", pg + 1),
+                                            FontId::proportional(10.5),
+                                            if selected {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(185, 192, 206)
+                                            },
+                                        );
+
+                                        if selected {
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                6.0,
+                                                Stroke::new(
+                                                    2.0_f32,
+                                                    Color32::from_rgb(95, 170, 255),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                    },
+                );
+            });
+
+        if let Some(pg) = clicked_page {
+            self.jump_pdf_page(ctx, pg + 1);
+        }
+    }
+
     fn draw_info_panel(&self, ctx: &egui::Context, canvas_rect: Rect) {
         let Some(act) = &self.active else {
             return;
@@ -1242,12 +2437,18 @@ impl FastViewApp {
         let panel_w = 276.0;
 
         egui::Area::new(egui::Id::new("fv_info_panel"))
-            .fixed_pos(Pos2::new(canvas_rect.right() - panel_w - 14.0, canvas_rect.top() + 46.0))
+            .fixed_pos(Pos2::new(
+                canvas_rect.right() - panel_w - 14.0,
+                canvas_rect.top() + 46.0,
+            ))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 232))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                    ))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -1339,21 +2540,124 @@ impl FastViewApp {
                     });
             });
     }
+
+    fn draw_pdf_info_panel(&self, ctx: &egui::Context, canvas_rect: Rect) {
+        let Some(session) = &self.pdf else {
+            return;
+        };
+        let Some(info) = &session.info else {
+            return;
+        };
+        let panel_w = 276.0;
+
+        egui::Area::new(egui::Id::new("fv_pdf_info_panel"))
+            .fixed_pos(Pos2::new(
+                canvas_rect.right() - panel_w - 14.0,
+                canvas_rect.top() + 46.0,
+            ))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 232))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w - 28.0);
+                        ui.label(
+                            RichText::new("PDF 文档信息")
+                                .size(14.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.separator();
+
+                        info_row(
+                            ui,
+                            "文件名",
+                            info.path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("-"),
+                        );
+                        info_row(ui, "渲染引擎", "Windows 原生 Direct2D PDF");
+                        info_row(
+                            ui,
+                            "当前页码",
+                            &format!("第 {} / {} 页", session.page_index + 1, info.page_count),
+                        );
+                        info_row(ui, "文件大小", &format_bytes(info.file_size));
+                        info_row(
+                            ui,
+                            "加密状态",
+                            if info.is_password_protected {
+                                "受密码保护 (已解锁)"
+                            } else {
+                                "未加密"
+                            },
+                        );
+
+                        if let Some(act) = &session.active_page {
+                            let pt_w = act.page.logical_w * 72.0 / 96.0;
+                            let pt_h = act.page.logical_h * 72.0 / 96.0;
+                            let mm_w = pt_w * 25.4 / 72.0;
+                            let mm_h = pt_h * 25.4 / 72.0;
+                            let paper = detect_paper_label(mm_w, mm_h)
+                                .map(|n| format!(" ({})", n))
+                                .unwrap_or_default();
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("当前页面渲染")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(120, 180, 255)),
+                            );
+                            info_row(
+                                ui,
+                                "页面尺寸",
+                                &format!("{:.0} × {:.0} mm{}", mm_w, mm_h, paper),
+                            );
+                            info_row(ui, "PDF 点数", &format!("{:.0} × {:.0} pt", pt_w, pt_h));
+                            info_row(
+                                ui,
+                                "渲染纹理",
+                                &format!(
+                                    "{} × {} px ({:.0} DPI)",
+                                    act.page.width, act.page.height, act.page.dpi
+                                ),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        info_row(
+                            ui,
+                            "页面缓存",
+                            &format!(
+                                "{} 页 ({:.1} MB)",
+                                self.pdf_engine.cached_count(),
+                                self.pdf_engine.cached_mb()
+                            ),
+                        );
+                    });
+            });
+    }
 }
 
 impl eframe::App for FastViewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.cache.bind_context(ctx);
+        self.pdf_engine.bind_context(ctx);
 
-        // 1. 拉取后台异步解码完成的图片
+        // 1A. 拉取后台异步解码完成的图片
         let completed = self.cache.poll();
-        if !completed.is_empty() {
+        if !completed.is_empty() && !self.is_pdf_mode() {
             if let Some(cur) = self.list.current().cloned() {
-                let need_apply = self
-                    .active
-                    .as_ref()
-                    .map(|a| a.path != cur)
-                    .unwrap_or(true);
+                let need_apply = self.active.as_ref().map(|a| a.path != cur).unwrap_or(true);
                 if need_apply {
                     if let Some(entry) = self.cache.get(&cur) {
                         self.apply_cache_entry(ctx, &cur, entry);
@@ -1361,6 +2665,93 @@ impl eframe::App for FastViewApp {
                 }
             }
         }
+
+        // 1B. 拉取后台异步打开与渲染完成的 PDF 事件
+        let pdf_ev = self.pdf_engine.poll();
+        for outcome in pdf_ev.open_outcomes {
+            match outcome {
+                PdfOpenOutcome::Opened(info) => {
+                    if let Some(session) = &mut self.pdf {
+                        if session.doc_id == info.doc_id {
+                            let target_page = session
+                                .restore_page
+                                .take()
+                                .unwrap_or(0)
+                                .min(info.page_count.saturating_sub(1));
+                            session.info = Some(info);
+                            session.page_index = target_page;
+                            self.on_pdf_page_changed(ctx);
+                        }
+                    }
+                }
+                PdfOpenOutcome::PasswordRequired {
+                    doc_id,
+                    path,
+                    wrong_password,
+                } => {
+                    if self.pdf.as_ref().map(|s| s.doc_id) == Some(doc_id) {
+                        self.last_error = None;
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("PDF");
+                        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                            "{} [需要密码] - FastView",
+                            name
+                        )));
+                        self.pdf_password = Some(PdfPasswordPrompt {
+                            path,
+                            input: String::new(),
+                            wrong_password,
+                            just_opened: true,
+                        });
+                    }
+                }
+                PdfOpenOutcome::Error { doc_id, message } => {
+                    if let Some(session) = &self.pdf {
+                        if session.doc_id == doc_id {
+                            let name = session
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("PDF");
+                            ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                                "{} [打开失败] - FastView",
+                                name
+                            )));
+                            self.last_error = Some(message);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !pdf_ev.rendered_pages.is_empty() {
+            if let Some((doc_id, cur_page, cur_quality)) = self.pdf.as_ref().map(|s| {
+                let q = s
+                    .active_page
+                    .as_ref()
+                    .filter(|a| a.page_index == s.page_index)
+                    .map(|a| a.page.quality_dim)
+                    .unwrap_or(0);
+                (s.doc_id, s.page_index, q)
+            }) {
+                if pdf_ev.rendered_pages.contains(&(doc_id, cur_page)) {
+                    if let Some(entry) = self.pdf_engine.get_page(doc_id, cur_page) {
+                        let should_apply = match &entry {
+                            PdfPageEntry::Ready(p) => p.quality_dim > cur_quality || cur_quality == 0,
+                            PdfPageEntry::Error(_) => cur_quality == 0,
+                        };
+                        if should_apply {
+                            self.apply_pdf_page_entry(ctx, cur_page, entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1C. PDF 高倍放大防抖重渲，始终保持文字矢量锐利
+        self.maybe_upgrade_pdf_dpi(ctx);
 
         // 2. 推进动图帧
         self.tick_animation(ctx);
@@ -1376,7 +2767,7 @@ impl eframe::App for FastViewApp {
         // 4. 快捷键 / 鼠标侧键 / 拖放打开
         self.handle_shortcuts_and_drops(ctx, canvas_rect);
 
-        // 5. 悬浮 HUD、缩略图栏、EXIF 面板与 Toast
+        // 5. 悬浮 HUD、缩略图栏、信息面板、模态框与 Toast
         self.draw_overlays(ctx, canvas_rect);
     }
 }
@@ -1412,7 +2803,6 @@ fn draw_transformed_texture(
     flip_h: bool,
     flip_v: bool,
 ) {
-    // 四个角顺序：左上(TL), 右上(TR), 右下(BR), 左下(BL)
     let mut uvs = [
         Pos2::new(0.0, 0.0),
         Pos2::new(1.0, 0.0),
@@ -1430,7 +2820,6 @@ fn draw_transformed_texture(
             uv.y = 1.0 - uv.y;
         }
     }
-    // 顺时针旋转 k*90°：每个屏幕角取逆时针前一个 UV 角
     let rot = (rotation_steps % 4) as usize;
     let rotated_uvs = [
         uvs[(4 - rot) % 4],
@@ -1457,7 +2846,7 @@ fn draw_transformed_texture(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// 放大时右下角鸟瞰导航小地图（支持直接拖拽/点击快速跳转大图任意位置）
+/// 放大时右下角鸟瞰导航小地图（支持直接拖拽/点击快速跳转大图或 PDF 任意位置）
 #[allow(clippy::too_many_arguments)]
 fn draw_minimap(
     ui: &mut egui::Ui,
@@ -1498,7 +2887,6 @@ fn draw_minimap(
         flip_v,
     );
 
-    // 计算当前视口在图片中的归一化矩形
     let norm_l = ((canvas_rect.left() - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
     let norm_r = ((canvas_rect.right() - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
     let norm_t = ((canvas_rect.top() - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
@@ -1521,8 +2909,11 @@ fn draw_minimap(
         egui::StrokeKind::Inside,
     );
 
-    // 点击或拖动鸟瞰图直接瞬移到大图对应区域
-    let resp = ui.interact(mini_rect, egui::Id::new("fv_minimap"), Sense::click_and_drag());
+    let resp = ui.interact(
+        mini_rect,
+        egui::Id::new("fv_minimap"),
+        Sense::click_and_drag(),
+    );
     if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
         let p = resp.interact_pointer_pos().unwrap();
         let nx = ((p.x - mini_rect.left()) / mini_rect.width()).clamp(0.0, 1.0);
@@ -1534,9 +2925,13 @@ fn draw_minimap(
 
 fn tb_btn(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).color(Color32::from_rgb(232, 236, 244)))
-            .fill(Color32::TRANSPARENT)
-            .corner_radius(CornerRadius::same(6)),
+        egui::Button::new(
+            RichText::new(label)
+                .size(12.5)
+                .color(Color32::from_rgb(232, 236, 244)),
+        )
+        .fill(Color32::TRANSPARENT)
+        .corner_radius(CornerRadius::same(6)),
     )
     .on_hover_text(tip)
 }

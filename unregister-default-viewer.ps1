@@ -2,9 +2,11 @@
 $ErrorActionPreference = "SilentlyContinue"
 $exts = @(".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".svg")
 $progId = "FastView.Image"
+$pdfProgId = "FastView.PDF"
 $classes = "HKCU:\Software\Classes"
 
 Remove-Item -Path "$classes\$progId" -Recurse -Force
+Remove-Item -Path "$classes\$pdfProgId" -Recurse -Force
 Remove-Item -Path "$classes\Applications\fastview.exe" -Recurse -Force
 Remove-Item -Path "HKCU:\Software\FastView" -Recurse -Force
 Remove-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name "FastView" -Force
@@ -13,6 +15,9 @@ foreach ($ext in $exts) {
     Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name $progId -Force
     Remove-Item -Path "$classes\SystemFileAssociations\$ext\shell\FastViewOpen" -Recurse -Force
 }
+
+Remove-ItemProperty -Path "$classes\.pdf\OpenWithProgids" -Name $pdfProgId -Force
+Remove-Item -Path "$classes\SystemFileAssociations\.pdf\shell\FastViewOpen" -Recurse -Force
 
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速看图.lnk"
 if (Test-Path $startMenu) { Remove-Item $startMenu -Force }

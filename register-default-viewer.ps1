@@ -9,15 +9,22 @@ if (-not (Test-Path $exe)) {
 
 $exts = @(".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".svg")
 $progId = "FastView.Image"
+$pdfProgId = "FastView.PDF"
 $classes = "HKCU:\Software\Classes"
 $iconSpec = "`"$exe`",0"
 
-Write-Output ">>> 1. 注册 ProgID ($progId) 与 Applications\fastview.exe（含内置 LOGO 图标）..."
+Write-Output ">>> 1. 注册 ProgID ($progId / $pdfProgId) 与 Applications\fastview.exe（含内置 LOGO 图标）..."
 New-Item -Path "$classes\$progId\DefaultIcon" -Force | Out-Null
 Set-ItemProperty -Path "$classes\$progId" -Name "(Default)" -Value "FastView 极速看图图像"
 Set-ItemProperty -Path "$classes\$progId\DefaultIcon" -Name "(Default)" -Value $iconSpec
 New-Item -Path "$classes\$progId\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$classes\$progId\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
+
+New-Item -Path "$classes\$pdfProgId\DefaultIcon" -Force | Out-Null
+Set-ItemProperty -Path "$classes\$pdfProgId" -Name "(Default)" -Value "FastView PDF 文档"
+Set-ItemProperty -Path "$classes\$pdfProgId\DefaultIcon" -Name "(Default)" -Value $iconSpec
+New-Item -Path "$classes\$pdfProgId\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "$classes\$pdfProgId\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 
 New-Item -Path "$classes\Applications\fastview.exe\DefaultIcon" -Force | Out-Null
 Set-ItemProperty -Path "$classes\Applications\fastview.exe" -Name "FriendlyAppName" -Value "FastView 极速看图"
@@ -25,11 +32,11 @@ Set-ItemProperty -Path "$classes\Applications\fastview.exe\DefaultIcon" -Name "(
 New-Item -Path "$classes\Applications\fastview.exe\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$classes\Applications\fastview.exe\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 
-Write-Output ">>> 2. 注册所有常见图片扩展名的打开方式与右键菜单..."
+Write-Output ">>> 2. 注册所有常见图片扩展名及 .pdf 的打开方式与右键菜单..."
 $capKey = "HKCU:\Software\FastView\Capabilities"
 New-Item -Path "$capKey\FileAssociations" -Force | Out-Null
 Set-ItemProperty -Path $capKey -Name "ApplicationName" -Value "FastView 极速看图"
-Set-ItemProperty -Path $capKey -Name "ApplicationDescription" -Value "极速纯净的 Rust GPU 原生图片查看器"
+Set-ItemProperty -Path $capKey -Name "ApplicationDescription" -Value "极速纯净的 Rust GPU 原生图片与 PDF 查看器"
 Set-ItemProperty -Path $capKey -Name "ApplicationIcon" -Value $iconSpec
 New-Item -Path "HKCU:\Software\RegisteredApplications" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name "FastView" -Value "Software\FastView\Capabilities"
@@ -49,6 +56,16 @@ foreach ($ext in $exts) {
     Set-ItemProperty -Path $ctx -Name "Icon" -Value $iconSpec
     Set-ItemProperty -Path "$ctx\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 }
+
+# 为 .pdf 注册“打开方式”与右键快捷菜单（不抢占你现有的默认 PDF 阅读器）
+New-Item -Path "$classes\.pdf\OpenWithProgids" -Force | Out-Null
+New-ItemProperty -Path "$classes\.pdf\OpenWithProgids" -Name $pdfProgId -PropertyType String -Value "" -Force | Out-Null
+Set-ItemProperty -Path "$capKey\FileAssociations" -Name ".pdf" -Value $pdfProgId
+$pdfCtx = "$classes\SystemFileAssociations\.pdf\shell\FastViewOpen"
+New-Item -Path "$pdfCtx\command" -Force | Out-Null
+Set-ItemProperty -Path $pdfCtx -Name "(Default)" -Value "使用 FastView 极速浏览打开"
+Set-ItemProperty -Path $pdfCtx -Name "Icon" -Value $iconSpec
+Set-ItemProperty -Path "$pdfCtx\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 
 Write-Output ">>> 3. 更新开始菜单快捷方式（绑定全新 LOGO 图标）..."
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速看图.lnk"
