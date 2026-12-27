@@ -1,6 +1,6 @@
 ﻿# 一键干净卸载 FastView 的全部注册表关联与快捷方式（零残留）
 $ErrorActionPreference = "SilentlyContinue"
-$exts = @(".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".svg")
+$exts = @(".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".svg", ".heic", ".heif", ".hif", ".avif")
 $cadExts = @(".dwg", ".dxf")
 $videoExts = @(".mp4", ".m4v", ".mpg", ".mpeg", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".ts", ".mts", ".m2ts", ".rmvb", ".3gp", ".vob")
 $progId = "FastView.Image"

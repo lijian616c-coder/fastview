@@ -1,6 +1,6 @@
 [package]
 name = "fastview"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2021"
 authors = ["lijian616c-coder"]
 license = "MIT"
@@ -34,6 +34,7 @@ trash = "5.2"
 rfd = "0.15"
 acadrust = "0.6.9"
 libloading = "0.8"
+heic-rs = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -41,6 +42,9 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Graphics_Imaging",
     "UI",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
     "Win32_System_WinRT",
 ] }
 

@@ -34,7 +34,7 @@
 - **丝滑无感切图**：内置 SIMD 极速 JPEG 解码（`zune-jpeg`），后台 4 线程**高优先级异步预加载前后各 4 张图片** + 智能 LRU 内存缓存（自动作废过期队列，狂按方向键绝不堆积卡死）。
 - **GPU 硬件加速画质**：OpenGL 纹理直渲染 + Mipmap 抗锯齿缩小 + GPU Mesh **0 毫秒零拷贝实时旋转/翻转**。
 - **全格式图片 + 全格式视频 + PDF 多页 + 2D CAD (DWG/DXF) 四合一**：
-  - **全格式图片**：支持 `JPG` / `JPEG` / `JFIF` / `PNG` / `WebP`（含**动态 WebP**） / `GIF`（**完整动图播放**） / `BMP` / `TIFF` / `ICO` / `TGA` / `QOI` / `HDR` / `PNM` / `SVG`，自动解析 EXIF `Orientation` 纠偏。
+  - **全格式图片**：支持 `JPG` / `JPEG` / `JFIF` / `PNG` / `WebP`（含**动态 WebP**） / `GIF`（**完整动图播放**） / **`HEIC` / `HEIF` / `HIF` / `AVIF`** / `BMP` / `TIFF` / `ICO` / `TGA` / `QOI` / `HDR` / `PNM` / `SVG`，自动解析 EXIF `Orientation` 纠偏。其中 **`HEIC`/`HEIF`/`HIF` 采用双引擎解码**（默认优先使用纯 Rust 多线程 `heic-rs` 极速解码——实测 3200 万像素照片仅 **~40 ms** 且无需购买微软商店 HEVC 插件，遇特殊编码或 `AVIF` 时自动无缝切换至 Windows 原生 WIC 兜底；同时兼容被误改名为 `.jpg` 的 HEIC 文件）。
   - **全格式视频播放（v1.3 新增，基于 `libmpv`）**：动态加载官方 `libmpv-2.dll`（FFmpeg + mpv 内核）+ **OpenGL GPU 零拷贝 FBO 渲染**（无 OpenGL 环境自动软件回退），通吃 **`MP4` / `MPEG` (`MPG`/`M2TS`/`TS`/`VOB`) / `MKV` / `MOV` / `AVI` / `WMV` / `FLV` / `WebM` / `RMVB` / `3GP`** 与 H.264 / H.265(HEVC) / AV1 / VP9 硬件解码；支持进度条悬停预览拖动、音量/静音、倍速（`0.25x–4x`）、单曲循环、**逐帧前后步进（`,` / `.`）**、多音轨与内嵌/外挂字幕切换（`A` / `S`）、**视频画面 0 毫秒旋转/缩放**及 **`Ctrl+C` 一键高清截帧**。
   - **原生 PDF 极速浏览（v1.1）**：直连 Windows 原生 `Windows.Data.Pdf` Direct2D 引擎，支持中文字体、加密 PDF 密码解锁、后台预渲染相邻页、**放大自动动态高 DPI 矢量重渲**、页码直达（`G`）、适合宽度（`W`）、页面缩略图栏（`T`）与 `F5` 原位刷新。
   - **原生 2D CAD 矢量浏览（v1.2）**：纯 Rust 原生解析 **`.dwg`（R12–R2018+）与 `.dxf`（ASCII/二进制）**，GPU 实时矢量渲染**无限倍率锐利缩放**；支持**图层管理面板（`L`，搜索/开关/颜色/冻结与锁定标识）**、**模型/布局空间切换**、**两点自动端点捕捉测距（`M`，显示距离/ΔX/ΔY/倾角）**、实时坐标栏、经典黑底/白纸自动反色（`B`）、GBK 旧图纸与 `MTEXT` 控制符解析、同目录 CAD 图纸快捷切换。
@@ -119,5 +119,6 @@ cargo run --release --example gen_icon
 ## 开源协议与致谢
 
 本项目自身源码基于 [MIT License](LICENSE) 开源，欢迎 Star、Issue 与 PR！
+- HEIC / HEIF 纯 Rust 多线程解码使用了 [`heic-rs`](https://crates.io/crates/heic-rs)（MIT / Apache-2.0 License）。
 - CAD (DWG/DXF) 解析使用了纯 Rust 开源库 [`acadrust`](https://crates.io/crates/acadrust)（MPL-2.0 License，作为未修改独立依赖库）。
 - 全格式视频播放通过在运行时动态加载官方预编译 [`libmpv-2.dll`](https://github.com/shinchiro/mpv-winbuild-cmake)（mpv / FFmpeg，LGPLv2.1+ / GPLv2+）实现；完整便携包 `fastview-windows-x64.zip` 随附该动态库。

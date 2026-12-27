@@ -34,11 +34,25 @@ impl ImageMeta {
             .unwrap_or_else(|| "IMG".to_string());
         meta.orientation = 1;
 
-        let Ok(file) = File::open(path) else {
-            return meta;
-        };
-        let mut reader = BufReader::new(file);
-        let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        let parsed_exif = File::open(path)
+            .ok()
+            .and_then(|file| {
+                let mut reader = BufReader::new(file);
+                exif::Reader::new().read_from_container(&mut reader).ok()
+            })
+            .or_else(|| {
+                // 对 kamadak-exif 未直接覆盖的 HEIC/HEIF 变体，借助 heic-rs 提取 EXIF TIFF 块
+                if crate::heic::is_heic_family_path(path)
+                    || crate::heic::detect_heif_ftyp_magic(path).is_some()
+                {
+                    let tiff = crate::heic::extract_exif_tiff(path)?;
+                    exif::Reader::new().read_raw(tiff).ok()
+                } else {
+                    None
+                }
+            });
+
+        let Some(exif) = parsed_exif else {
             return meta;
         };
 

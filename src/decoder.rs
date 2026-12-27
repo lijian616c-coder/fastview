@@ -63,19 +63,39 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage, String> {
         }
     }
 
+    // 3.5 HEIC / HEIF / HIF / AVIF（Windows 原生 WIC 优先 + 纯 Rust heic-rs 免插件自动兜底）
+    if crate::heic::is_heic_family_ext(&ext) {
+        return decode_heic_image(path, meta, &ext);
+    }
+
     // 4. 通用静态光栅图（JPEG 自动走 SIMD zune-jpeg，PNG/WebP/BMP/TIFF/ICO/TGA/QOI 等）
-    let reader = ImageReader::open(path)
+    let reader = match ImageReader::open(path)
         .map_err(|e| format!("无法打开文件: {}", e))?
         .with_guessed_format()
-        .map_err(|e| format!("无法识别图像格式: {}", e))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(heif_fmt) = crate::heic::detect_heif_ftyp_magic(path) {
+                return decode_heic_image(path, meta, &heif_fmt.to_ascii_lowercase());
+            }
+            return Err(format!("无法识别图像格式: {}", e));
+        }
+    };
 
     if let Some(fmt) = reader.format() {
         meta.format_name = format!("{:?}", fmt).to_ascii_uppercase();
     }
 
-    let mut dyn_img = reader
-        .decode()
-        .map_err(|e| format!("图像解码失败: {}", e))?;
+    let mut dyn_img = match reader.decode() {
+        Ok(img) => img,
+        Err(e) => {
+            // 兼容实际内容为 HEIC/HEIF/AVIF 但扩展名被改为 .jpg 等情况
+            if let Some(heif_fmt) = crate::heic::detect_heif_ftyp_magic(path) {
+                return decode_heic_image(path, meta, &heif_fmt.to_ascii_lowercase());
+            }
+            return Err(format!("图像解码失败: {}", e));
+        }
+    };
 
     // 自动应用 EXIF 拍摄方向纠偏
     dyn_img = apply_exif_orientation(dyn_img, meta.orientation);
@@ -118,13 +138,33 @@ pub fn decode_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         return rasterize_svg(&bytes, THUMB_MAX_DIM);
     }
 
+    if crate::heic::is_heic_family_ext(&ext) {
+        return crate::heic::decode_heic_thumbnail(path, THUMB_MAX_DIM);
+    }
+
     let meta = ImageMeta::read_exif(path);
-    let reader = ImageReader::open(path)
+    let reader = match ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if crate::heic::detect_heif_ftyp_magic(path).is_some() {
+                return crate::heic::decode_heic_thumbnail(path, THUMB_MAX_DIM);
+            }
+            return Err(e.to_string());
+        }
+    };
 
-    let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    let mut dyn_img = match reader.decode() {
+        Ok(img) => img,
+        Err(e) => {
+            if crate::heic::detect_heif_ftyp_magic(path).is_some() {
+                return crate::heic::decode_heic_thumbnail(path, THUMB_MAX_DIM);
+            }
+            return Err(e.to_string());
+        }
+    };
     dyn_img = apply_exif_orientation(dyn_img, meta.orientation);
     let thumb = dyn_img.thumbnail(THUMB_MAX_DIM, THUMB_MAX_DIM).to_rgba8();
     let (w, h) = thumb.dimensions();
@@ -219,6 +259,29 @@ fn decode_animated_webp(path: &Path, mut meta: ImageMeta) -> Result<Option<Decod
         meta,
         byte_size,
     }))
+}
+
+fn decode_heic_image(path: &Path, mut meta: ImageMeta, ext_hint: &str) -> Result<DecodedImage, String> {
+    let decoded = crate::heic::decode_heic_full(path, MAX_TEXTURE_DIM)?;
+    meta.format_name = crate::heic::detect_heif_ftyp_magic(path)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| ext_hint.to_ascii_uppercase());
+    meta.orig_width = decoded.orig_width;
+    meta.orig_height = decoded.orig_height;
+    meta.frame_count = 1;
+    // HEIF/AVIF 方向已由 WIC 或 heic-rs 按 ISOBMFF irot/imir 完成纠偏，禁止二次叠加 EXIF 旋转
+    let byte_size = decoded.rgba.len();
+
+    Ok(DecodedImage {
+        frames: vec![DecodedFrame {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+            delay: Duration::from_millis(100),
+        }],
+        meta,
+        byte_size,
+    })
 }
 
 fn decode_svg(path: &Path, mut meta: ImageMeta) -> Result<DecodedImage, String> {

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 /// 支持的全部主流图像扩展名（小写）
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
-    "hdr", "pbm", "pgm", "ppm", "pam", "svg",
+    "hdr", "pbm", "pgm", "ppm", "pam", "svg", "heic", "heif", "hif", "avif",
 ];
 
 pub fn is_supported_image(path: &Path) -> bool {

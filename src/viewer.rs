@@ -441,15 +441,16 @@ impl FastViewApp {
                 "全部支持格式 (图片 / 视频 / PDF / CAD)",
                 &[
                     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
-                    "svg", "tga", "qoi", "hdr", "pdf", "dwg", "dxf", "mp4", "m4v", "mpg", "mpeg",
-                    "mkv", "mov", "avi", "wmv", "flv", "webm", "ts", "mts", "m2ts", "rmvb", "3gp",
+                    "svg", "heic", "heif", "hif", "avif", "tga", "qoi", "hdr", "pdf", "dwg",
+                    "dxf", "mp4", "m4v", "mpg", "mpeg", "mkv", "mov", "avi", "wmv", "flv", "webm",
+                    "ts", "mts", "m2ts", "rmvb", "3gp",
                 ],
             )
             .add_filter(
                 "图片文件",
                 &[
                     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
-                    "svg", "tga", "qoi", "hdr",
+                    "svg", "heic", "heif", "hif", "avif", "tga", "qoi", "hdr",
                 ],
             )
             .add_filter(
@@ -2004,7 +2005,7 @@ impl FastViewApp {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "支持全格式图片 · MP4/MPEG/MKV/MOV/AVI 视频 · PDF · CAD 2D (DWG/DXF)",
+                            "支持全格式图片 (含 HEIC/AVIF) · MP4/MPEG/MKV/MOV/AVI 视频 · PDF · CAD 2D (DWG/DXF)",
                         )
                         .size(12.0)
                         .color(Color32::from_rgb(115, 122, 136)),
