@@ -199,7 +199,7 @@ pub fn decode_heic_rs(path: &Path, max_dim: u32, is_thumb: bool) -> Result<HeicD
 }
 
 /// 极速 2×2 区域采样缩小（将 32MP 大图缩为 160px 缩略图仅需 ~1-2ms，清晰无锯齿）
-fn fast_box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub fn fast_box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
     let sw = src_w as usize;
     let sh = src_h as usize;
@@ -237,7 +237,7 @@ fn fast_box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_
     out
 }
 
-fn fit_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+pub fn fit_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     if w == 0 || h == 0 || (w <= max_dim && h <= max_dim) {
         return (w.max(1), h.max(1));
     }

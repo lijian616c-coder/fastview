@@ -2,6 +2,7 @@
 $ErrorActionPreference = "Stop"
 
 $exe = Join-Path $PSScriptRoot "fastview.exe"
+$thumbDll = Join-Path $PSScriptRoot "fastview_thumb.dll"
 $ico = Join-Path $PSScriptRoot "assets\fastview.ico"
 if (-not (Test-Path $exe)) {
     throw "未找到 $exe，请先编译生成 fastview.exe"
@@ -10,6 +11,9 @@ if (-not (Test-Path $exe)) {
 $exts = @(".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".svg", ".heic", ".heif", ".hif", ".avif")
 $cadExts = @(".dwg", ".dxf")
 $videoExts = @(".mp4", ".m4v", ".mpg", ".mpeg", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".ts", ".mts", ".m2ts", ".rmvb", ".3gp", ".vob")
+$thumbExts = @(".heic", ".heif", ".hif", ".webp", ".svg", ".qoi", ".tga", ".pdf", ".dwg", ".dxf")
+$thumbClsid = "{7F4E2B91-8A3C-4D6E-9B12-5C8A1E4F3D20}"
+$thumbHandlerIid = "{E357FCCD-A995-4576-B01F-234630154E96}"
 $progId = "FastView.Image"
 $pdfProgId = "FastView.PDF"
 $cadProgId = "FastView.CAD"
@@ -107,7 +111,43 @@ foreach ($ext in $videoExts) {
     Set-ItemProperty -Path "$vidCtx\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 }
 
-Write-Output ">>> 3. 更新开始菜单快捷方式（绑定全新 LOGO 图标）..."
+Write-Output ">>> 3. 注册 Windows 资源管理器原生极速缩略图扩展 (fastview_thumb.dll)..."
+if (Test-Path $thumbDll) {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    # 授予 Windows 隔离代理进程 (dllhost.exe / AppContainer) 对程序目录及 DLL 的只读执行权限
+    & icacls $PSScriptRoot /grant "*S-1-15-2-1:(OI)(CI)(RX)" /Q | Out-Null
+    & icacls $thumbDll /grant "*S-1-15-2-1:(RX)" /Q | Out-Null
+
+    if ($isAdmin) {
+        # 按微软安全规范将 CLSID 写入 HKLM 并加入 Approved 白名单，使插件安全运行在独立隔离进程 dllhost.exe 中
+        $hklmClsid = "HKLM:\Software\Classes\CLSID\$thumbClsid"
+        New-Item -Path "$hklmClsid\InprocServer32" -Force | Out-Null
+        Set-ItemProperty -Path $hklmClsid -Name "(Default)" -Value "FastView 极速缩略图引擎"
+        Set-ItemProperty -Path "$hklmClsid\InprocServer32" -Name "(Default)" -Value $thumbDll
+        Set-ItemProperty -Path "$hklmClsid\InprocServer32" -Name "ThreadingModel" -Value "Both"
+
+        $approvedKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"
+        New-Item -Path $approvedKey -Force | Out-Null
+        Set-ItemProperty -Path $approvedKey -Name $thumbClsid -Value "FastView 极速缩略图引擎"
+
+        # 清理可能残留的旧 HKCU CLSID，统一由 HKLM 沙盒代理激活
+        Remove-Item -Path "$classes\CLSID\$thumbClsid" -Recurse -Force -ErrorAction SilentlyContinue
+
+        foreach ($ext in $thumbExts) {
+            $shEx = "$classes\$ext\ShellEx\$thumbHandlerIid"
+            New-Item -Path $shEx -Force | Out-Null
+            Set-ItemProperty -Path $shEx -Name "(Default)" -Value $thumbClsid
+        }
+        Write-Output "   ✅ 已启用资源管理器极速缩略图加速（独立沙盒 dllhost.exe）：$($thumbExts -join ' ')"
+    } else {
+        Write-Output "   ⚠️ 提示：Windows 缩略图扩展需写入 HKLM 白名单以供系统沙盒 dllhost.exe 安全调用。"
+        Write-Output "      如需开启资源管理器 HEIC/WebP/SVG/PDF/CAD 缩略图加速，请右键以【管理员身份运行】本脚本一次（右键菜单与打开方式已完成用户级注册）。"
+    }
+} else {
+    Write-Output "   未检测到 fastview_thumb.dll，跳过资源管理器缩略图扩展注册（不影响主程序使用）。"
+}
+
+Write-Output ">>> 4. 更新开始菜单快捷方式（绑定全新 LOGO 图标）..."
 $oldStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速看图.lnk"
 if (Test-Path $oldStartMenu) { Remove-Item $oldStartMenu -Force -ErrorAction SilentlyContinue }
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FastView 极速浏览.lnk"
@@ -119,7 +159,7 @@ $sc.IconLocation = if (Test-Path $ico) { $ico } else { $iconSpec }
 $sc.Description = "FastView 极速浏览（Rust 原生 GPU 全能查看器）"
 $sc.Save()
 
-Write-Output ">>> 4. 通知 Windows 资源管理器立即刷新图标缓存 (SHChangeNotify)..."
+Write-Output ">>> 5. 通知 Windows 资源管理器立即刷新图标与缩略图缓存 (SHChangeNotify)..."
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;

@@ -24,8 +24,11 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Release binary (with embedded PE icon)
-        run: cargo build --release
+      - name: Build Release binary & Explorer thumbnail DLL (with embedded PE icon)
+        run: cargo build --release --workspace
+
+      - name: Run unit tests (viewer + thumbnail extension)
+        run: cargo test --release --workspace
 
       - name: Verify embedded Win32 PE icon resource
         shell: pwsh
@@ -60,6 +63,7 @@ jobs:
           New-Item -ItemType Directory -Path "dist\bundle\assets" -Force | Out-Null
           Copy-Item "target\release\fastview.exe" "dist\fastview.exe"
           Copy-Item "target\release\fastview.exe" "dist\bundle\fastview.exe"
+          Copy-Item "target\release\fastview_thumb.dll" "dist\bundle\fastview_thumb.dll"
           Copy-Item "dist\mpv\libmpv-2.dll" "dist\bundle\libmpv-2.dll"
           Copy-Item "register-default-viewer.ps1" "dist\bundle\"
           Copy-Item "unregister-default-viewer.ps1" "dist\bundle\"
@@ -85,7 +89,7 @@ jobs:
             ### 下载文件说明（选其一即可）
             | 文件 | 适用场景 | 包含内容 |
             | :--- | :--- | :--- |
-            | **`fastview-windows-x64.zip`** | **推荐完整版（含视频全格式硬解）** | `fastview.exe` + **`libmpv-2.dll`**（全格式 MP4/MPEG/MKV/MOV/AVI/FLV/RMVB 解码内核）+ 一键注册/卸载右键菜单脚本 + 图标 + `README.md` |
+            | **`fastview-windows-x64.zip`** | **推荐完整版（含视频硬解 + 资源管理器极速缩略图扩展）** | `fastview.exe` + **`fastview_thumb.dll`**（Windows 资源管理器 15× HEIC 缩略图加速 + WebP/SVG/PDF/CAD 缩略图）+ **`libmpv-2.dll`**（全格式视频硬解内核）+ 一键注册/卸载脚本 + 图标 + `README.md` |
             | **`fastview.exe`** | 轻量单文件版（图片 / PDF / CAD） | 独立原生单文件程序（即下即用；如需播放视频，下载上方完整 zip 或将 `libmpv-2.dll` 放同目录即可） |
 
             > 详细功能介绍与快捷键一览请查看仓库主页 [README.md](https://github.com/lijian616c-coder/fastview#readme)。

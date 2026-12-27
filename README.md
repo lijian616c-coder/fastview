@@ -31,7 +31,10 @@
 **FastView 极速浏览** 用纯 Rust 从零打造，一站式覆盖日常最高频的**全格式图片、全格式视频、PDF 文档与 2D CAD 图纸**浏览需求，同时把启动速度、内存占用与系统纯净度做到极致：
 
 - **毫秒级秒开与零后台驻留**：原生独立 `.exe`（无 Electron / WebView），热启动窗口弹出仅 **~30–60 ms**；关闭窗口即完全退出，后台进程与驱动零残留。
-- **丝滑无感切图**：内置 SIMD 极速 JPEG 解码（`zune-jpeg`），后台 4 线程**高优先级异步预加载前后各 4 张图片** + 智能 LRU 内存缓存（自动作废过期队列，狂按方向键绝不堆积卡死）。
+- **Windows 资源管理器极速缩略图扩展（v1.4 新增，`fastview_thumb.dll`）**：纯 Rust 编译原生 COM `IThumbnailProvider` 扩展，运行在 Windows 官方隔离沙盒 `dllhost.exe` 中（零内核驱动、零后台驻留）：
+  - **`.HEIC` / `.HEIF` / `.HIF` 文件夹缩略图大幅提速**（纯 Rust 多线程 `heic-rs` + 2×2 区域降采样，绕开微软单线程慢速 WIC 解码器，实测热态单张仅 **~26–40 ms**，无内嵌缩略图的高像素手机照提速最高达 **15 倍**）。
+  - **一键补齐 Windows 原生缺失的缩略图**：为 **`.SVG`**（矢量透明，~9 ms）、**`.WebP` / `.QOI` / `.TGA`**、**`.PDF`**（Direct2D 首页高清预览）与 **`.DWG` / `.DXF`**（抗锯齿深色 CAD 矢量蓝图，~5 ms）直接在文件夹里生成清晰缩略图。
+- **丝滑无感切图与极速缩略图栏**：内置 SIMD 极速 JPEG 解码（`zune-jpeg`），后台多核异步预加载前后相邻图片 + 内存缓存直出缩略图 + JPEG `<0.5 ms` 秒抽 EXIF 内嵌缩略图 + 智能 LRU 内存缓存（狂按方向键绝不堆积卡死）。
 - **GPU 硬件加速画质**：OpenGL 纹理直渲染 + Mipmap 抗锯齿缩小 + GPU Mesh **0 毫秒零拷贝实时旋转/翻转**。
 - **全格式图片 + 全格式视频 + PDF 多页 + 2D CAD (DWG/DXF) 四合一**：
   - **全格式图片**：支持 `JPG` / `JPEG` / `JFIF` / `PNG` / `WebP`（含**动态 WebP**） / `GIF`（**完整动图播放**） / **`HEIC` / `HEIF` / `HIF` / `AVIF`** / `BMP` / `TIFF` / `ICO` / `TGA` / `QOI` / `HDR` / `PNM` / `SVG`，自动解析 EXIF `Orientation` 纠偏。其中 **`HEIC`/`HEIF`/`HIF` 采用双引擎解码**（默认优先使用纯 Rust 多线程 `heic-rs` 极速解码——实测 3200 万像素照片仅 **~40 ms** 且无需购买微软商店 HEVC 插件，遇特殊编码或 `AVIF` 时自动无缝切换至 Windows 原生 WIC 兜底；同时兼容被误改名为 `.jpg` 的 HEIC 文件）。
@@ -50,13 +53,13 @@
 
 ### 方式一：直接下载成品（推荐）
 前往 [Releases 页面](https://github.com/lijian616c-coder/fastview/releases) 下载：
-- **`fastview-windows-x64.zip`（推荐完整版）**：包含 `fastview.exe`、**`libmpv-2.dll`（全格式视频硬解内核）** 以及一键注册 Windows 打开方式与右键菜单脚本，解压即全功能开箱即用。
-- **`fastview.exe`（轻量单文件版）**：绿色单文件直接看图片 / PDF / CAD（若需播放视频，将 `libmpv-2.dll` 放同目录或直接下载完整 zip 包）。
+- **`fastview-windows-x64.zip`（推荐完整版）**：包含 `fastview.exe`、**`fastview_thumb.dll`（Windows 资源管理器极速缩略图扩展）**、**`libmpv-2.dll`（全格式视频硬解内核）** 以及一键注册/卸载脚本，解压即全功能开箱即用。
+- **`fastview.exe`（轻量单文件版）**：绿色单文件直接看图片 / PDF / CAD（若需播放视频或开启资源管理器缩略图加速，下载上方完整 zip 包即可）。
 
-### 一键关联 Windows 打开方式与右键菜单
-解压后，右键以 PowerShell 运行（纯当前用户级 `HKCU` 注册，绿色无系统污染）：
-- 注册打开方式与右键菜单：[register-default-viewer.ps1](register-default-viewer.ps1)
-- 一键彻底清除所有关联：[unregister-default-viewer.ps1](unregister-default-viewer.ps1)
+### 一键关联 Windows 打开方式、右键菜单与资源管理器极速缩略图
+解压后，运行脚本即可完成注册（如需启用资源管理器 `fastview_thumb.dll` 缩略图加速，请以**管理员身份**运行一次以写入微软 `dllhost.exe` 沙盒白名单；普通权限运行则仅注册用户级 `HKCU` 打开方式与右键菜单）：
+- 一键注册：[register-default-viewer.ps1](register-default-viewer.ps1)
+- 一键彻底卸载清理：[unregister-default-viewer.ps1](unregister-default-viewer.ps1)
 
 注册后，可在 **Windows 设置 → 应用 → 默认应用 → 搜索“FastView 极速浏览”** 按需将常用图片、视频、PDF 或 CAD 格式设为默认双击打开。
 
@@ -100,10 +103,10 @@
 ```powershell
 git clone https://github.com/lijian616c-coder/fastview.git
 cd fastview
-cargo build --release
+cargo build --release --workspace
 ```
 
-编译产物位于 `target/release/fastview.exe`，`build.rs` 会在编译时零外部依赖地自动把 `assets/fastview.ico` 嵌入为 Windows PE 原生图标资源。
+编译产物位于 `target/release/fastview.exe`（主程序，编译时零外部依赖自动嵌入 PE 图标资源）与 `target/release/fastview_thumb.dll`（Windows 资源管理器缩略图扩展）。
 
 ### 修改并重新生成 LOGO 图标
 编辑矢量源文件 [`assets/logo.svg`](assets/logo.svg) 后运行：

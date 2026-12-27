@@ -1,4 +1,4 @@
-use crate::decoder::{decode_full, decode_thumbnail, DecodedImage};
+use crate::decoder::{decode_full, decode_thumbnail, make_thumb_from_decoded, DecodedImage};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -119,8 +119,11 @@ impl ImageCache {
                 .ok();
         }
 
-        // 启动 2 个低优先级缩略图后台线程
-        for idx in 0..2 {
+        // 启动多核并发缩略图后台线程（3–6 线程并行解码，大幅提速数百张 HEIC/JPG 目录缩略图栏）
+        let thumb_workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(3, 6))
+            .unwrap_or(4);
+        for idx in 0..thumb_workers {
             let t_rx = thumb_rx_in.clone();
             let tr_tx = thumb_res_tx.clone();
             let ctx_holder = repaint_ctx.clone();
@@ -242,9 +245,25 @@ impl ImageCache {
 
     pub fn get_or_request_thumb(&mut self, path: &Path) -> Option<&(u32, u32, Vec<u8>)> {
         let key = path.to_path_buf();
-        if !self.thumbs.contains_key(&key) && !self.thumb_in_flight.contains(&key) {
-            self.thumb_in_flight.insert(key.clone());
-            let _ = self.thumb_tx.send(key.clone());
+        if !self.thumbs.contains_key(&key) {
+            // 若内存已有全尺寸缓存，直接 <1ms 内存降采样生成缩略图，避免重复读盘解码
+            if let Some(CacheEntry::Ready(img)) = self.entries.get(&key) {
+                if let Some(thumb) = make_thumb_from_decoded(img) {
+                    self.thumbs.insert(key.clone(), Some(thumb));
+                    self.thumb_lru.retain(|p| p != &key);
+                    self.thumb_lru.push_back(key.clone());
+                    while self.thumb_lru.len() > MAX_THUMB_ITEMS {
+                        if let Some(old) = self.thumb_lru.pop_front() {
+                            self.thumbs.remove(&old);
+                        }
+                    }
+                    return self.thumbs.get(&key).and_then(|o| o.as_ref());
+                }
+            }
+            if !self.thumb_in_flight.contains(&key) {
+                self.thumb_in_flight.insert(key.clone());
+                let _ = self.thumb_tx.send(key.clone());
+            }
         }
         self.thumbs.get(&key).and_then(|o| o.as_ref())
     }
