@@ -3,11 +3,15 @@
 //! 运行于 Windows 官方隔离代理进程 `dllhost.exe` 中，零后台驻留、零内核驱动、纯 HKCU 绿色注册。
 
 mod cad_thumb;
+mod context_menu;
 mod decoders;
 mod pdf_thumb;
 
 #[cfg(windows)]
-mod com_server {
+pub mod com_server {
+    use crate::context_menu::win11_menu::{
+        CLSID_FASTVIEW_MENU_DIR, CLSID_FASTVIEW_MENU_FILE, FastViewMenuFactory, MenuKind,
+    };
     use crate::decoders::{ThumbPixels, decode_stream_thumbnail};
     use std::ffi::c_void;
     use std::sync::Mutex;
@@ -37,7 +41,21 @@ mod com_server {
     const MAX_STREAM_BYTES: usize = 128 * 1024 * 1024;
 
     /// 活动 COM 对象 + LockServer 引用计数（供 DllCanUnloadNow 判断何时可安全卸载 DLL）
-    static DLL_LOCKS: AtomicUsize = AtomicUsize::new(0);
+    pub static DLL_LOCKS: AtomicUsize = AtomicUsize::new(0);
+    /// 本 DLL 的 HMODULE 句柄（在 DllMain 中记录，供 IExplorerCommand 定位同目录 fastview.exe）
+    pub static DLL_HMODULE: AtomicUsize = AtomicUsize::new(0);
+
+    #[no_mangle]
+    pub unsafe extern "system" fn DllMain(
+        hinst: *mut c_void,
+        reason: u32,
+        _reserved: *mut c_void,
+    ) -> BOOL {
+        if reason == 1 /* DLL_PROCESS_ATTACH */ {
+            DLL_HMODULE.store(hinst as usize, Ordering::Relaxed);
+        }
+        BOOL(1)
+    }
 
     #[implement(IInitializeWithStream, IThumbnailProvider)]
     struct FastViewThumbProvider {
@@ -174,12 +192,18 @@ mod com_server {
             *ppv = std::ptr::null_mut();
         }
         let clsid = unsafe { *rclsid };
-        if clsid != CLSID_FASTVIEW_THUMB {
-            return CLASS_E_CLASSNOTAVAILABLE;
+        if clsid == CLSID_FASTVIEW_THUMB {
+            let factory: IClassFactory = FastViewThumbFactory::new().into();
+            unsafe { factory.query(riid, ppv) }
+        } else if clsid == CLSID_FASTVIEW_MENU_DIR {
+            let factory: IClassFactory = FastViewMenuFactory::new(MenuKind::Directory).into();
+            unsafe { factory.query(riid, ppv) }
+        } else if clsid == CLSID_FASTVIEW_MENU_FILE {
+            let factory: IClassFactory = FastViewMenuFactory::new(MenuKind::File).into();
+            unsafe { factory.query(riid, ppv) }
+        } else {
+            CLASS_E_CLASSNOTAVAILABLE
         }
-
-        let factory: IClassFactory = FastViewThumbFactory::new().into();
-        unsafe { factory.query(riid, ppv) }
     }
 
     /// 标准 COM 卸载检测导出入口
@@ -295,6 +319,9 @@ mod com_server {
     }
 
     #[cfg(test)]
+    pub static COM_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[cfg(test)]
     mod tests {
         use super::*;
         use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -302,6 +329,7 @@ mod com_server {
 
         #[test]
         fn com_thumbnail_provider_heic_svg_dxf_roundtrip() {
+            let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             // 1. 通过 DllGetClassObject 获取 COM 工厂并创建 IThumbnailProvider 实例
             let mut factory_ptr: *mut c_void = std::ptr::null_mut();
             let hr = unsafe {

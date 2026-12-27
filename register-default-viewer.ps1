@@ -152,6 +152,42 @@ if (Test-Path $thumbDll) {
             Set-ItemProperty -Path $shEx -Name "(Default)" -Value $thumbClsid
         }
         Write-Output "   ✅ 已启用资源管理器极速缩略图加速（独立沙盒 dllhost.exe）：$($thumbExts -join ' ')"
+
+        # 3B. 注册 Windows 11 第一层现代右键菜单（Sparse Package + IExplorerCommand，与 Bandizip / 终端并列）
+        $msixPath = Join-Path $PSScriptRoot "fastview_shell.msix"
+        $cerPath = Join-Path $PSScriptRoot "fastview_shell.cer"
+        $manifestDir = Join-Path $PSScriptRoot "shell-pkg"
+        $osBuild = [System.Environment]::OSVersion.Version.Build
+        if ($osBuild -ge 22000) {
+            Write-Output ">>> 3B. 注册 Windows 11 第一层现代右键菜单（无需点开「显示更多选项」）..."
+            try {
+                # 若便携包未自带预打包的 .msix 且本机有 Windows SDK，则现场自动打包签名
+                if (-not (Test-Path $msixPath) -and (Test-Path (Join-Path $manifestDir "AppxManifest.xml"))) {
+                    $makeappx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+                    $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+                    if ($makeappx -and $signtool) {
+                        & $makeappx.FullName pack /d $manifestDir /p $msixPath /nv /o | Out-Null
+                        $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=FastView" -KeyUsage DigitalSignature -FriendlyName "FastView Local Shell Extension" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+                        Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
+                        & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $msixPath | Out-Null
+                        Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
+                    }
+                }
+
+                if ((Test-Path $msixPath) -and (Test-Path $cerPath)) {
+                    # 卸载旧版同名包（避免升级冲突），导入公钥证书至 LocalMachine\TrustedPeople 并注册 Sparse Package
+                    Get-AppxPackage -Name "FastView.ShellExt" -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+                    Get-ChildItem "Cert:\LocalMachine\TrustedPeople" -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq "CN=FastView" } | Remove-Item -Force -ErrorAction SilentlyContinue
+                    Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
+                    Add-AppxPackage -Path $msixPath -ExternalLocation $PSScriptRoot
+                    Write-Output "   ✅ 已启用 Windows 11 第一层右键菜单（右键文件夹/图片/视频/PDF/CAD 直接置顶显示）！"
+                } else {
+                    Write-Output "   ⚠️ 未找到 fastview_shell.msix / fastview_shell.cer，跳过 Win11 一级右键菜单（经典展开菜单已可用）。"
+                }
+            } catch {
+                Write-Output "   ⚠️ Win11 一级右键菜单注册遇到提示：$($_.Exception.Message)"
+            }
+        }
     } else {
         Write-Output "   ⚠️ 提示：Windows 缩略图扩展需写入 HKLM 白名单以供系统沙盒 dllhost.exe 安全调用。"
         Write-Output "      如需开启资源管理器 HEIC/WebP/SVG/PDF/CAD 缩略图加速，请右键以【管理员身份运行】本脚本一次（右键菜单与打开方式已完成用户级注册）。"

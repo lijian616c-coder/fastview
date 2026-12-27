@@ -5,6 +5,9 @@
 # Local compiled binary & runtime DLLs (distributed via GitHub Releases instead of git history)
 /*.exe
 /*.dll
+/*.msix
+/*.cer
+/*.pfx
 
 # Machine-specific Cargo linker config (avoid leaking local paths)
 /.cargo/config.toml

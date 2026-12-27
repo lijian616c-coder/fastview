@@ -41,6 +41,10 @@ foreach ($ext in $videoExts) {
 Remove-Item -Path "$classes\Directory\shell\FastViewGallery" -Recurse -Force
 Remove-Item -Path "$classes\Directory\Background\shell\FastViewGallery" -Recurse -Force
 
+# 干净卸载 Windows 11 第一层现代右键菜单 Sparse Package 及公钥证书
+Get-AppxPackage -Name "FastView.ShellExt" -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+Get-ChildItem "Cert:\LocalMachine\TrustedPeople" -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq "CN=FastView" } | Remove-Item -Force -ErrorAction SilentlyContinue
+
 Remove-Item -Path "$classes\CLSID\$thumbClsid" -Recurse -Force
 Remove-Item -Path "HKLM:\Software\Classes\CLSID\$thumbClsid" -Recurse -Force
 Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" -Name $thumbClsid -Force
