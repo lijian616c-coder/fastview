@@ -9,6 +9,7 @@ mod heic;
 mod pdf;
 mod scanner;
 mod video;
+mod video_rescue;
 mod video_view;
 mod viewer;
 

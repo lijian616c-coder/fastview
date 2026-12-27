@@ -1,3 +1,6 @@
+use crate::video_rescue::{
+    self, ActiveVirtualStream, RescuePlan, StreamRegistry, VideoPlayMode, VideoProbeReport,
+};
 use eframe::glow::{self, HasContext as _};
 use egui::{ColorImage, TextureFilter, TextureHandle, TextureId, TextureOptions};
 use libloading::Library;
@@ -12,17 +15,12 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
     "asf", "flv", "f4v", "webm", "rmvb", "rm", "3gp", "3g2", "vob", "ogv", "mxf", "divx",
 ];
 
+/// 判断目标路径是否为视频文件（包含标准视频扩展名、下载临时后缀与容器魔数嗅探）
 pub fn is_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|s| {
-            let lower = s.to_ascii_lowercase();
-            VIDEO_EXTENSIONS.contains(&lower.as_str())
-        })
-        .unwrap_or(false)
+    video_rescue::is_video_or_partial(path)
 }
 
-/// 扫描同目录下的视频文件列表（自然排序）
+/// 扫描同目录下的视频文件列表（自然排序，兼容未下载完的 .!qb / .part / .crdownload / .xltd 等）
 pub fn scan_video_siblings(target: &Path) -> (Vec<PathBuf>, usize) {
     let Some(parent) = target.parent() else {
         return (vec![target.to_path_buf()], 0);
@@ -33,7 +31,7 @@ pub fn scan_video_siblings(target: &Path) -> (Vec<PathBuf>, usize) {
         .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_file() && is_video(p))
+        .filter(|p| p.is_file() && video_rescue::is_video_by_name(p))
         .collect();
 
     if !files
@@ -98,6 +96,7 @@ const MPV_EVENT_AUDIO_RECONFIG: c_int = 18;
 const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 
 const MPV_END_FILE_REASON_ERROR: c_int = 4;
+const MPV_ERROR_LOADING_FAILED: c_int = -13;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
 const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
@@ -149,6 +148,21 @@ struct MpvOpenGlFbo {
     h: c_int,
     internal_format: c_int,
 }
+
+#[repr(C)]
+struct MpvStreamCbInfo {
+    cookie: *mut c_void,
+    read_fn: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>,
+    seek_fn: Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>,
+    size_fn: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    close_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    cancel_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+type FnMpvStreamCbOpenRo =
+    unsafe extern "C" fn(*mut c_void, *mut c_char, *mut MpvStreamCbInfo) -> c_int;
+type FnMpvStreamCbAddRo =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, *mut c_void, FnMpvStreamCbOpenRo) -> c_int;
 
 type FnMpvCreate = unsafe extern "C" fn() -> *mut MpvHandle;
 type FnMpvInitialize = unsafe extern "C" fn(*mut MpvHandle) -> c_int;
@@ -203,6 +217,7 @@ struct MpvApi {
     render_context_render: FnMpvRenderContextRender,
     render_context_report_swap: FnMpvRenderContextReportSwap,
     render_context_free: FnMpvRenderContextFree,
+    stream_cb_add_ro: Option<FnMpvStreamCbAddRo>,
 }
 
 impl MpvApi {
@@ -274,6 +289,10 @@ impl MpvApi {
                     FnMpvRenderContextReportSwap
                 ),
                 render_context_free: sym!(b"mpv_render_context_free\0", FnMpvRenderContextFree),
+                stream_cb_add_ro: lib
+                    .get::<FnMpvStreamCbAddRo>(b"mpv_stream_cb_add_ro\0")
+                    .ok()
+                    .map(|s| *s),
                 _lib: lib,
             })
         }
@@ -363,6 +382,91 @@ unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
 }
 
 // ============================================================================
+// libmpv 自定义零拷贝虚拟流回调（protocol = "fvrescue"）
+// ============================================================================
+
+unsafe extern "C" fn fv_stream_open_ro(
+    user_data: *mut c_void,
+    uri: *mut c_char,
+    info: *mut MpvStreamCbInfo,
+) -> c_int {
+    let res = std::panic::catch_unwind(|| {
+        if user_data.is_null() || uri.is_null() || info.is_null() {
+            return MPV_ERROR_LOADING_FAILED;
+        }
+        let registry = &*(user_data as *const StreamRegistry);
+        let uri_str = CStr::from_ptr(uri).to_string_lossy();
+        let Some(spec) = registry.lookup(&uri_str) else {
+            return MPV_ERROR_LOADING_FAILED;
+        };
+        let Ok(stream) = ActiveVirtualStream::open(spec) else {
+            return MPV_ERROR_LOADING_FAILED;
+        };
+        let boxed = Box::new(stream);
+        (*info).cookie = Box::into_raw(boxed) as *mut c_void;
+        (*info).read_fn = Some(fv_stream_read);
+        (*info).seek_fn = Some(fv_stream_seek);
+        (*info).size_fn = Some(fv_stream_size);
+        (*info).close_fn = Some(fv_stream_close);
+        (*info).cancel_fn = Some(fv_stream_cancel);
+        0
+    });
+    res.unwrap_or(MPV_ERROR_LOADING_FAILED)
+}
+
+unsafe extern "C" fn fv_stream_read(cookie: *mut c_void, buf: *mut c_char, nbytes: u64) -> i64 {
+    let res = std::panic::catch_unwind(|| {
+        if cookie.is_null() || buf.is_null() {
+            return -1;
+        }
+        let stream = &mut *(cookie as *mut ActiveVirtualStream);
+        let len = (nbytes as usize).min(4 * 1024 * 1024);
+        let slice = std::slice::from_raw_parts_mut(buf as *mut u8, len);
+        stream.read(slice)
+    });
+    res.unwrap_or(-1)
+}
+
+unsafe extern "C" fn fv_stream_seek(cookie: *mut c_void, offset: i64) -> i64 {
+    let res = std::panic::catch_unwind(|| {
+        if cookie.is_null() {
+            return -1;
+        }
+        let stream = &mut *(cookie as *mut ActiveVirtualStream);
+        stream.seek(offset)
+    });
+    res.unwrap_or(-1)
+}
+
+unsafe extern "C" fn fv_stream_size(cookie: *mut c_void) -> i64 {
+    let res = std::panic::catch_unwind(|| {
+        if cookie.is_null() {
+            return -1;
+        }
+        let stream = &*(cookie as *const ActiveVirtualStream);
+        stream.size() as i64
+    });
+    res.unwrap_or(-1)
+}
+
+unsafe extern "C" fn fv_stream_cancel(cookie: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if !cookie.is_null() {
+            let stream = &*(cookie as *const ActiveVirtualStream);
+            stream.cancel();
+        }
+    });
+}
+
+unsafe extern "C" fn fv_stream_close(cookie: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if !cookie.is_null() {
+            drop(Box::from_raw(cookie as *mut ActiveVirtualStream));
+        }
+    });
+}
+
+// ============================================================================
 // 视频后端（零拷贝 OpenGL FBO 主路径 + 软件渲染自动回退路径）
 // ============================================================================
 
@@ -416,6 +520,8 @@ pub struct VideoEngine {
     handle: *mut MpvHandle,
     render_ctx: *mut MpvRenderContext,
     wakeup: Box<RenderWakeup>,
+    stream_registry: Box<StreamRegistry>,
+    stream_cb_ready: bool,
     target: VideoRenderTarget,
 
     pub path: PathBuf,
@@ -425,6 +531,7 @@ pub struct VideoEngine {
     pub paused: bool,
     pub time_pos: f64,
     pub duration: f64,
+    pub percent_pos: f64,
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
@@ -432,7 +539,15 @@ pub struct VideoEngine {
     pub has_frame: bool,
     pub eof_reached: bool,
     pub meta: VideoMeta,
+    pub play_mode: VideoPlayMode,
+    pub probe_report: VideoProbeReport,
+    pub is_partial_file: bool,
+    pub needs_reference_mp4: bool,
     pub last_error: Option<String>,
+    pub status_notice: Option<String>,
+
+    fallback_stage: u8,
+    pending_seek_after_load: Option<f64>,
 }
 
 impl VideoEngine {
@@ -475,6 +590,23 @@ impl VideoEngine {
             return Err(format!("libmpv 初始化失败: {}", msg));
         }
 
+        // 注册零拷贝自定义虚拟流协议 `fvrescue://`（用于跳过前导空洞与无 moov MP4 实时抢救）
+        let mut stream_registry = Box::new(StreamRegistry::new());
+        let stream_cb_ready = if let Some(add_ro) = api.stream_cb_add_ro {
+            let proto = CString::new("fvrescue").unwrap();
+            let rc = unsafe {
+                add_ro(
+                    handle,
+                    proto.as_ptr(),
+                    (&mut *stream_registry as *mut StreamRegistry) as *mut c_void,
+                    fv_stream_open_ro,
+                )
+            };
+            rc >= 0
+        } else {
+            false
+        };
+
         // 优先尝试零拷贝 OpenGL GPU FBO 渲染，不支持时自动无缝回退到软件渲染
         let (render_ctx, target, backend_label) = match Self::init_opengl_target(&api, handle, frame)
         {
@@ -503,6 +635,8 @@ impl VideoEngine {
             handle,
             render_ctx,
             wakeup,
+            stream_registry,
+            stream_cb_ready,
             target,
             path: path.to_path_buf(),
             siblings,
@@ -510,6 +644,7 @@ impl VideoEngine {
             paused: false,
             time_pos: 0.0,
             duration: 0.0,
+            percent_pos: 0.0,
             volume: 100.0,
             muted: false,
             speed: 1.0,
@@ -521,7 +656,14 @@ impl VideoEngine {
                 render_backend: backend_label,
                 ..VideoMeta::default()
             },
+            play_mode: VideoPlayMode::Normal,
+            probe_report: VideoProbeReport::default(),
+            is_partial_file: false,
+            needs_reference_mp4: false,
             last_error: None,
+            status_notice: None,
+            fallback_stage: 0,
+            pending_seek_after_load: None,
         };
 
         engine.load_file(path);
@@ -633,30 +775,209 @@ impl VideoEngine {
         ))
     }
 
-    /// 在已有 libmpv 实例上秒切新视频文件（零重新初始化，毫秒级切换！）
+    /// 在已有 libmpv 实例上秒切新视频文件（正常文件零开销直通；未完成/残缺文件自动启用容错或抢救管线）
     pub fn load_file(&mut self, path: &Path) {
+        self.load_file_internal(path, None);
+    }
+
+    /// 重新加载正在下载增长中的视频，并自动跳回刷新前的播放进度
+    pub fn reload_growing_file(&mut self) {
+        let p = self.path.clone();
+        let prev_pos = if self.time_pos > 0.3 {
+            Some(self.time_pos)
+        } else {
+            None
+        };
+        self.load_file_internal(&p, prev_pos);
+    }
+
+    /// 使用用户手动指定的完整同源 MP4/MOV 作为参考，零拷贝重建虚拟索引并立即预览
+    pub fn rescue_with_reference_mp4(&mut self, ref_path: &Path) -> Result<String, String> {
+        if !self.stream_cb_ready {
+            return Err("当前 libmpv 版本不支持自定义虚拟流回调 (mpv_stream_cb_add_ro)".to_string());
+        }
+        let plan = video_rescue::build_ref_mp4_rescue(&self.path, &self.probe_report, ref_path)?;
+        let summary = plan.mode.summary();
+        self.start_rescue_plan(plan);
+        Ok(summary)
+    }
+
+    /// 手动切换至软解容错模式重载当前视频（遇到花屏/损坏块/硬解异常时可用）
+    pub fn force_tolerance_reload(&mut self) {
+        let prev_pos = if self.time_pos > 0.3 {
+            Some(self.time_pos)
+        } else {
+            None
+        };
+        self.pending_seek_after_load = prev_pos;
+        self.start_tolerance_load("手动启用软解容错与索引重建".to_string());
+    }
+
+    pub fn take_status_notice(&mut self) -> Option<String> {
+        self.status_notice.take()
+    }
+
+    fn load_file_internal(&mut self, path: &Path, restore_pos: Option<f64>) {
         self.path = path.to_path_buf();
         self.has_frame = false;
         self.eof_reached = false;
         self.time_pos = 0.0;
         self.duration = 0.0;
+        self.percent_pos = 0.0;
         self.last_error = None;
+        self.needs_reference_mp4 = false;
+        self.status_notice = None;
+        self.pending_seek_after_load = restore_pos;
         self.meta.file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         self.meta.width = 0;
         self.meta.height = 0;
         self.meta.audio_tracks.clear();
         self.meta.sub_tracks.clear();
 
+        // 快速预检文件是否带有下载临时后缀、前导全零空洞或缺少 MP4 moov
+        let report = video_rescue::probe_video_file(path);
+        self.is_partial_file = report.looks_incomplete();
+        self.probe_report = report.clone();
+
+        // 策略 1：明确检测到前导大空洞或 MP4 缺少/截断 moov 时，直接优先走零拷贝抢救流
+        if self.stream_cb_ready
+            && (report.leading_zero_bytes >= 4096 || report.is_mp4_missing_moov())
+        {
+            match video_rescue::build_auto_rescue_plan(path, &report, None) {
+                Ok(plan) => {
+                    self.start_rescue_plan(plan);
+                    return;
+                }
+                Err(_) => {
+                    // 即使自动抢救暂未匹配参考视频，先走一次容错模式尝试（兼容特殊 fMP4 / 变体容器）
+                }
+            }
+        }
+
+        // 策略 2：明确是下载中的未完成文件（.!qb / .part / .crdownload / .xltd 等）直接启用容错模式
+        if report.looks_incomplete() {
+            let reason = if report.has_download_suffix {
+                "检测到未完成下载临时文件，已启用软解与索引重建".to_string()
+            } else if report.is_mp4_missing_moov() {
+                "检测到 MP4 索引不完整，尝试强兼容解码".to_string()
+            } else {
+                "检测到残缺/增长流，已启用容错解码".to_string()
+            };
+            self.start_tolerance_load(reason);
+            return;
+        }
+
+        // 策略 3：常规完整视频——保持最高效的标准硬解直通，0 额外开销
+        self.fallback_stage = 0;
+        self.play_mode = VideoPlayMode::Normal;
+        self.apply_normal_options();
         let path_str = path.to_string_lossy();
         self.run_command(&["loadfile", &path_str, "replace"]);
         self.set_paused(false);
         self.wakeup.dirty.store(true, Ordering::Release);
     }
 
+    fn apply_normal_options(&self) {
+        self.set_string("hwdec", "auto-copy");
+        self.set_string("index", "default");
+        self.set_string("force-seekable", "no");
+        self.set_string("demuxer-lavf-format", "");
+        self.set_string("demuxer-lavf-o", "");
+        self.set_string("vd-lavc-o", "");
+    }
+
+    fn apply_tolerance_options(&self, lavf_format: Option<&str>) {
+        // 残缺/含空洞视频切纯软解 + 自动重建缺失索引 + 忽略 FFmpeg 坏包错误
+        self.set_string("hwdec", "no");
+        self.set_string("index", "recreate");
+        self.set_string("force-seekable", "yes");
+        self.set_string("demuxer-lavf-format", lavf_format.unwrap_or(""));
+        self.set_string(
+            "demuxer-lavf-o",
+            "fflags=+genpts+igndts+discardcorrupt,err_detect=ignore_err",
+        );
+        self.set_string("vd-lavc-o", "err_detect=ignore_err");
+    }
+
+    fn start_tolerance_load(&mut self, reason: String) {
+        self.fallback_stage = 1;
+        self.play_mode = VideoPlayMode::Tolerance { reason };
+        self.is_partial_file = true;
+        self.last_error = None;
+        self.apply_tolerance_options(None);
+        let path_str = self.path.to_string_lossy().into_owned();
+        self.run_command(&["loadfile", &path_str, "replace"]);
+        self.set_paused(false);
+        self.wakeup.dirty.store(true, Ordering::Release);
+    }
+
+    fn start_rescue_plan(&mut self, plan: RescuePlan) {
+        self.fallback_stage = 2;
+        self.is_partial_file = true;
+        self.needs_reference_mp4 = false;
+        self.last_error = None;
+        self.has_frame = false;
+        self.eof_reached = false;
+        self.status_notice = Some(plan.mode.summary());
+        self.play_mode = plan.mode;
+        self.apply_tolerance_options(plan.lavf_format);
+
+        let uri = self.stream_registry.register(plan.spec);
+        self.run_command(&["loadfile", &uri, "replace"]);
+        self.set_paused(false);
+        self.wakeup.dirty.store(true, Ordering::Release);
+    }
+
+    fn handle_playback_error(&mut self, err_code: c_int) {
+        // 阶段 0 -> 1：普通模式失败时，自动无缝降级到“容错软解 + 索引重建”重试
+        if self.fallback_stage == 0 {
+            self.start_tolerance_load("常规解码失败，已自动切换软解容错模式".to_string());
+            return;
+        }
+
+        // 阶段 1 -> 2：容错模式依然失败，尝试零拷贝虚拟流抢救（跳过空洞 / MP4 同目录参考或盲扫）
+        if self.fallback_stage == 1 && self.stream_cb_ready {
+            self.fallback_stage = 2;
+            match video_rescue::build_auto_rescue_plan(&self.path, &self.probe_report, None) {
+                Ok(plan) => {
+                    self.start_rescue_plan(plan);
+                    return;
+                }
+                Err(rescue_msg) => {
+                    if self.probe_report.is_mp4_missing_moov() {
+                        self.needs_reference_mp4 = true;
+                        self.last_error = Some(rescue_msg);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if self.probe_report.is_mp4_missing_moov() || self.probe_report.is_mp4_family(&self.path) {
+            self.needs_reference_mp4 = true;
+            self.last_error = Some(
+                "该 MP4 缺少末尾索引 (moov) 或文件头不完整，无法直接读取画面参数。\n可点击下方按钮选择一个同设备/同系列的完整 MP4 作为参考，实时重建索引预览（不修改原文件）。"
+                    .to_string(),
+            );
+        } else if self.probe_report.leading_zero_bytes >= self.probe_report.file_size
+            && self.probe_report.file_size > 0
+        {
+            self.last_error = Some(
+                "文件内容目前全部为空（全零预分配占位，尚未下载到有效视频数据块）。".to_string(),
+            );
+        } else {
+            self.last_error = Some(format!(
+                "视频解码或播放出错: {}\n（若为未下完文件，可能已被下载器加密，或首尾关键数据块尚未下载完成）",
+                self.api.err_str(err_code)
+            ));
+        }
+    }
+
     /// 每帧非阻塞轮询 libmpv 事件、同步播放进度并在有新帧时渲染到 GPU 纹理
     pub fn poll_and_render(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         // 1. 非阻塞排空全部待处理事件
         let mut need_meta_refresh = false;
+        let mut deferred_error: Option<c_int> = None;
         loop {
             let ev = unsafe { (self.api.wait_event)(self.handle, 0.0) };
             if ev.is_null() {
@@ -667,7 +988,18 @@ impl VideoEngine {
                 break;
             }
             match event_id {
-                MPV_EVENT_FILE_LOADED | MPV_EVENT_VIDEO_RECONFIG | MPV_EVENT_AUDIO_RECONFIG => {
+                MPV_EVENT_FILE_LOADED => {
+                    need_meta_refresh = true;
+                    self.last_error = None;
+                    if let Some(target_pos) = self.pending_seek_after_load.take() {
+                        if target_pos > 0.2 {
+                            let arg = format!("{:.3}", target_pos);
+                            self.run_command(&["seek", &arg, "absolute"]);
+                        }
+                    }
+                    self.wakeup.dirty.store(true, Ordering::Release);
+                }
+                MPV_EVENT_VIDEO_RECONFIG | MPV_EVENT_AUDIO_RECONFIG => {
                     need_meta_refresh = true;
                     self.wakeup.dirty.store(true, Ordering::Release);
                 }
@@ -679,13 +1011,16 @@ impl VideoEngine {
                     if !(*ev).data.is_null() {
                         let ef = &*((*ev).data as *const MpvEventEndFile);
                         if ef.reason == MPV_END_FILE_REASON_ERROR {
-                            self.last_error =
-                                Some(format!("视频解码或播放出错: {}", self.api.err_str(ef.error)));
+                            deferred_error = Some(ef.error);
                         }
                     }
                 },
                 _ => {}
             }
+        }
+
+        if let Some(err_code) = deferred_error {
+            self.handle_playback_error(err_code);
         }
 
         if need_meta_refresh {
@@ -699,6 +1034,11 @@ impl VideoEngine {
         if let Some(d) = self.get_double("duration") {
             if d > 0.0 {
                 self.duration = d;
+            }
+        }
+        if let Some(pct) = self.get_double("percent-pos") {
+            if pct.is_finite() {
+                self.percent_pos = pct.clamp(0.0, 100.0);
             }
         }
         if let Some(p) = self.get_flag("pause") {
@@ -990,6 +1330,14 @@ impl VideoEngine {
         self.time_pos = clamped;
         let arg = format!("{:.3}", clamped);
         self.run_command(&["seek", &arg, "absolute"]);
+    }
+
+    /// 按百分比跳转（适用于缺少总时长元数据的未完成 TS / MKV / 裸流）
+    pub fn seek_percent(&mut self, pct: f64) {
+        let clamped = pct.clamp(0.0, 100.0);
+        self.percent_pos = clamped;
+        let arg = format!("{:.2}", clamped);
+        self.run_command(&["seek", &arg, "absolute-percent"]);
     }
 
     pub fn frame_step(&mut self, forward: bool) {
@@ -1446,5 +1794,165 @@ mod tests {
             (api.render_context_free)(rctx);
             (api.terminate_destroy)(h);
         }
+    }
+
+    /// 端到端实机验证：用真实 libmpv-2.dll + fvrescue:// 零拷贝自定义流解码：
+    /// 1) 缺末尾 moov 的 99% 残缺 MP4（通过参考视频虚拟合成 FastStart MP4）；
+    /// 2) 缺 moov 但含内联 SPS/PPS 的 MP4（无参考文件盲扫 Annex-B）；
+    /// 3) 头部含 128KB 全零空洞的未完成文件（零拷贝跳过空洞）；
+    /// 4) 验证所有容错参数在 libmpv-2.dll 中均合法生效。
+    #[cfg(windows)]
+    #[test]
+    fn test_libmpv_end_to_end_incomplete_video_rescue() {
+        use crate::video_rescue::test_fixtures::{build_complete_tail_moov_mp4, sample_h264_nals};
+
+        let Ok(api) = MpvApi::load() else {
+            eprintln!("libmpv-2.dll not present in test dir, skipping rescue integration test");
+            return;
+        };
+        let add_ro = api
+            .stream_cb_add_ro
+            .expect("libmpv-2.dll must export mpv_stream_cb_add_ro");
+
+        let dir = std::env::temp_dir().join(format!(
+            "fastview_mpv_e2e_rescue_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            let h = (api.create)();
+            assert!(!h.is_null());
+            set_option_str(&api, h, "vo", "null");
+            set_option_str(&api, h, "ao", "null");
+            set_option_str(&api, h, "keep-open", "yes");
+            assert_eq!((api.initialize)(h), 0);
+
+            let mut registry = Box::new(StreamRegistry::new());
+            let proto = CString::new("fvrescue").unwrap();
+            let rc = add_ro(
+                h,
+                proto.as_ptr(),
+                (&mut *registry as *mut StreamRegistry) as *mut c_void,
+                fv_stream_open_ro,
+            );
+            assert_eq!(rc, 0, "mpv_stream_cb_add_ro failed: {}", api.err_str(rc));
+
+            // 校验容错配置选项在真实 libmpv 上均返回成功
+            for &(k, v) in &[
+                ("hwdec", "no"),
+                ("index", "recreate"),
+                ("force-seekable", "yes"),
+                (
+                    "demuxer-lavf-o",
+                    "fflags=+genpts+igndts+discardcorrupt,err_detect=ignore_err",
+                ),
+                ("vd-lavc-o", "err_detect=ignore_err"),
+            ] {
+                let ck = CString::new(k).unwrap();
+                let cv = CString::new(v).unwrap();
+                let r = (api.set_property_string)(h, ck.as_ptr(), cv.as_ptr());
+                assert_eq!(r, 0, "mpv_set_property_string({}={}) failed: {}", k, v, api.err_str(r));
+            }
+
+            let load_and_expect_16x16 = |uri: &str, lavf_fmt: Option<&str>| {
+                let fk = CString::new("demuxer-lavf-format").unwrap();
+                let fv = CString::new(lavf_fmt.unwrap_or("")).unwrap();
+                (api.set_property_string)(h, fk.as_ptr(), fv.as_ptr());
+
+                let c0 = CString::new("loadfile").unwrap();
+                let c1 = CString::new(uri).unwrap();
+                let c2 = CString::new("replace").unwrap();
+                let args = [c0.as_ptr(), c1.as_ptr(), c2.as_ptr(), ptr::null()];
+                assert_eq!((api.command)(h, args.as_ptr()), 0);
+
+                let mut loaded = false;
+                let mut err_seen: Option<String> = None;
+                let mut dw = 0i64;
+                let mut dh = 0i64;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    let ev = (api.wait_event)(h, 0.05);
+                    if ev.is_null() {
+                        continue;
+                    }
+                    let id = (*ev).event_id;
+                    if id == MPV_EVENT_FILE_LOADED || id == MPV_EVENT_VIDEO_RECONFIG {
+                        loaded = true;
+                    } else if id == MPV_EVENT_END_FILE && !(*ev).data.is_null() {
+                        let ef = &*((*ev).data as *const MpvEventEndFile);
+                        if ef.reason == MPV_END_FILE_REASON_ERROR {
+                            err_seen = Some(api.err_str(ef.error));
+                            break;
+                        }
+                    }
+                    if loaded {
+                        let kw = CString::new("dwidth").unwrap();
+                        let kh = CString::new("dheight").unwrap();
+                        let mut w = 0i64;
+                        let mut ht = 0i64;
+                        if (api.get_property)(h, kw.as_ptr(), MPV_FORMAT_INT64, (&mut w as *mut i64) as *mut c_void) >= 0
+                            && (api.get_property)(h, kh.as_ptr(), MPV_FORMAT_INT64, (&mut ht as *mut i64) as *mut c_void) >= 0
+                            && w > 0
+                            && ht > 0
+                        {
+                            dw = w;
+                            dh = ht;
+                            break;
+                        }
+                    }
+                }
+                assert!(err_seen.is_none(), "uri={} 解码报错: {:?}", uri, err_seen);
+                assert!(loaded, "uri={} 未触发 FILE_LOADED", uri);
+                assert_eq!((dw, dh), (16, 16), "uri={} 解码分辨率不匹配", uri);
+            };
+
+            // 场景 1：缺末尾 moov 的 MP4 + 参考视频零拷贝重建 FastStart MP4
+            let full_mp4 = build_complete_tail_moov_mp4(6, false);
+            let ref_path = dir.join("ref_complete.mp4");
+            std::fs::write(&ref_path, &full_mp4).unwrap();
+            let moov_pos = full_mp4.windows(4).position(|w| w == b"moov").unwrap() - 4;
+            let broken_mp4 = dir.join("broken_99pct.mp4.!qb");
+            std::fs::write(&broken_mp4, &full_mp4[..moov_pos]).unwrap();
+            let rep1 = video_rescue::probe_video_file(&broken_mp4);
+            let plan1 = video_rescue::build_ref_mp4_rescue(&broken_mp4, &rep1, &ref_path).unwrap();
+            let uri1 = registry.register(plan1.spec);
+            load_and_expect_16x16(&uri1, plan1.lavf_format);
+
+            // 场景 2：缺 moov 但含内联 SPS/PPS 的 MP4（无参考文件盲扫 Annex-B）
+            let iso_dir = dir.join("iso");
+            std::fs::create_dir_all(&iso_dir).unwrap();
+            let inline_mp4 = build_complete_tail_moov_mp4(5, true);
+            let moov2 = inline_mp4.windows(4).position(|w| w == b"moov").unwrap() - 4;
+            let inline_broken = iso_dir.join("camera_cut.mp4.part");
+            std::fs::write(&inline_broken, &inline_mp4[..moov2]).unwrap();
+            let rep2 = video_rescue::probe_video_file(&inline_broken);
+            let plan2 = video_rescue::build_auto_rescue_plan(&inline_broken, &rep2, None).unwrap();
+            let uri2 = registry.register(plan2.spec);
+            load_and_expect_16x16(&uri2, plan2.lavf_format);
+
+            // 场景 3：头部含 128KB 全零空洞的未完成文件 -> 跳过空洞零拷贝直通解码
+            let (sps, pps, idr) = sample_h264_nals();
+            let mut hole_file = vec![0u8; 128 * 1024];
+            for _ in 0..3 {
+                hole_file.extend_from_slice(&[0, 0, 0, 1]);
+                hole_file.extend_from_slice(&sps);
+                hole_file.extend_from_slice(&[0, 0, 0, 1]);
+                hole_file.extend_from_slice(&pps);
+                hole_file.extend_from_slice(&[0, 0, 0, 1]);
+                hole_file.extend_from_slice(&idr);
+            }
+            let hole_path = iso_dir.join("bt_piece0_missing.crdownload");
+            std::fs::write(&hole_path, &hole_file).unwrap();
+            let rep3 = video_rescue::probe_video_file(&hole_path);
+            let plan3 = video_rescue::build_auto_rescue_plan(&hole_path, &rep3, None).unwrap();
+            let uri3 = registry.register(plan3.spec);
+            load_and_expect_16x16(&uri3, Some("h264"));
+
+            (api.terminate_destroy)(h);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -457,8 +457,13 @@ impl FastViewApp {
                 "视频文件 (MP4 / MPEG / MKV / MOV / AVI 等)",
                 video::VIDEO_EXTENSIONS,
             )
+            .add_filter(
+                "未下载完的视频 (.!qb / .part / .crdownload / .xltd 等)",
+                crate::video_rescue::DOWNLOAD_TEMP_EXTENSIONS,
+            )
             .add_filter("PDF 文档", &["pdf"])
-            .add_filter("CAD 2D 图纸 (DWG / DXF)", &["dwg", "dxf"]);
+            .add_filter("CAD 2D 图纸 (DWG / DXF)", &["dwg", "dxf"])
+            .add_filter("所有文件 (*.*)", &["*"]);
 
         if let Some(dir) = self
             .current_file_path()
@@ -469,6 +474,30 @@ impl FastViewApp {
         }
         if let Some(file) = dialog.pick_file() {
             self.open_path(ctx, &file);
+        }
+    }
+
+    fn pick_reference_mp4_for_rescue(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("选择同设备 / 同来源的完整参考 MP4 / MOV 文件（只读参考，不修改原文件）")
+            .add_filter("MP4 / MOV 参考视频", &["mp4", "mov", "m4v", "3gp"]);
+        if let Some(dir) = self.current_file_path().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(ref_file) = dialog.pick_file() else {
+            return;
+        };
+        if let Some(v) = &mut self.video {
+            match v.rescue_with_reference_mp4(&ref_file) {
+                Ok(summary) => {
+                    self.last_error = None;
+                    self.set_toast(summary);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.clone());
+                    self.set_toast(e);
+                }
+            }
         }
     }
 
@@ -1535,9 +1564,9 @@ impl FastViewApp {
                 "explorer" => self.reveal_in_explorer(),
                 "reload" => {
                     if let Some(v) = &mut self.video {
-                        let p = v.path.clone();
-                        v.load_file(&p);
-                        self.set_toast("已重新加载视频");
+                        v.reload_growing_file();
+                        self.last_error = None;
+                        self.set_toast("已重新加载视频并保持当前播放进度");
                     } else if let Some(session) = &self.cad {
                         let path = session.path.clone();
                         self.open_cad(ctx, &path, None);
@@ -1758,6 +1787,21 @@ impl FastViewApp {
                         video_toast = Some(v.cycle_audio_track());
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("⟳ 续载下载中的视频 (F5)").clicked() {
+                        v.reload_growing_file();
+                        video_toast = Some("已续载视频并保持播放进度".to_string());
+                        ui.close_menu();
+                    }
+                    if ui.button("🛡 软解容错模式重试").clicked() {
+                        v.force_tolerance_reload();
+                        video_toast = Some("已切换至软解容错与索引重建模式".to_string());
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("🛠 选择同源完整 MP4 参考修复预览...").clicked() {
+                    self.pick_reference_mp4_for_rescue();
+                    ui.close_menu();
                 }
                 if let Some(msg) = video_toast {
                     self.set_toast(msg);
@@ -1934,21 +1978,99 @@ impl FastViewApp {
                     self.show_thumbs,
                 );
             }
-        } else if let Some(err) = &self.last_error {
-            let heading = if self.is_video_mode() {
-                "无法播放视频"
-            } else if self.is_pdf_mode() {
-                "无法打开 PDF 文档"
+        } else if let Some(err) = self.last_error.clone() {
+            if self.is_video_mode() {
+                let needs_ref = self
+                    .video
+                    .as_ref()
+                    .map(|v| v.needs_reference_mp4 || v.is_partial_file)
+                    .unwrap_or(false);
+                let mut do_pick_ref = false;
+                let mut do_retry_tol = false;
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(Rect::from_center_size(
+                        canvas_rect.center(),
+                        Vec2::new(560.0, 220.0),
+                    )),
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("无法直接播放该视频")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(248, 130, 130)),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(&err)
+                                    .size(13.5)
+                                    .color(Color32::from_rgb(215, 220, 232)),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                let total_w = if needs_ref { 404.0 } else { 140.0 };
+                                let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                                ui.add_space(pad);
+                                if needs_ref {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("🛠 选择同源完整 MP4 参考修复预览...")
+                                                    .size(13.5)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(48, 120, 240))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .min_size(Vec2::new(260.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_pick_ref = true;
+                                    }
+                                    ui.add_space(8.0);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("⟳ 容错重试 (F5)")
+                                                .size(13.0)
+                                                .color(Color32::from_rgb(230, 235, 245)),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(136.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_retry_tol = true;
+                                }
+                            });
+                        });
+                    },
+                );
+                if do_pick_ref {
+                    self.pick_reference_mp4_for_rescue();
+                } else if do_retry_tol {
+                    if let Some(v) = &mut self.video {
+                        v.force_tolerance_reload();
+                        self.last_error = None;
+                        self.set_toast("已使用软解容错模式重试");
+                    }
+                }
             } else {
-                "无法显示图片"
-            };
-            ui.painter().text(
-                canvas_rect.center(),
-                Align2::CENTER_CENTER,
-                format!("{}\n{}", heading, err),
-                FontId::proportional(16.0),
-                Color32::from_rgb(240, 120, 120),
-            );
+                let heading = if self.is_pdf_mode() {
+                    "无法打开 PDF 文档"
+                } else {
+                    "无法显示图片"
+                };
+                ui.painter().text(
+                    canvas_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{}\n{}", heading, err),
+                    FontId::proportional(16.0),
+                    Color32::from_rgb(240, 120, 120),
+                );
+            }
         } else if self.is_video_mode() {
             ui.painter().text(
                 canvas_rect.center(),
@@ -2112,9 +2234,15 @@ impl FastViewApp {
                             format_duration(v.duration)
                         ));
                     }
+                    let (badge_txt, is_warn_badge) = v.play_mode.badge();
+                    let badge_color = if is_warn_badge {
+                        Color32::from_rgb(217, 130, 24)
+                    } else {
+                        Color32::from_rgb(124, 77, 255)
+                    };
                     (
-                        Some("VIDEO"),
-                        Color32::from_rgb(124, 77, 255),
+                        Some(badge_txt),
+                        badge_color,
                         counter,
                         name,
                         parts.join(" · "),
@@ -2375,6 +2503,14 @@ impl FastViewApp {
                     self.set_toast(format!("逆时针旋转 {}°", self.rotation_steps as u16 * 90));
                 }
                 VideoOverlayEvent::ResetView => self.set_fit_window(),
+                VideoOverlayEvent::ReloadGrowing => {
+                    if let Some(v) = &mut self.video {
+                        v.reload_growing_file();
+                        self.last_error = None;
+                        self.set_toast("已重新加载增长中的视频并保持进度");
+                    }
+                }
+                VideoOverlayEvent::PickReferenceMp4 => self.pick_reference_mp4_for_rescue(),
                 VideoOverlayEvent::Toast(m) => self.set_toast(m),
             }
         } else if hud_visible && has_content && self.is_cad_mode() {
@@ -3646,11 +3782,18 @@ impl eframe::App for FastViewApp {
         }
 
         // 0D. 驱动 libmpv 渲染当前视频帧到 GPU FBO 纹理并同步状态
+        let mut video_notice: Option<String> = None;
         if let Some(v) = &mut self.video {
             v.poll_and_render(ctx, frame);
             if let Some(err) = v.last_error.clone() {
                 self.last_error = Some(err);
+            } else if v.has_frame {
+                self.last_error = None;
             }
+            video_notice = v.take_status_notice();
+        }
+        if let Some(notice) = video_notice {
+            self.set_toast(notice);
         }
 
         // 0E. 处理视频高清截帧到剪贴板 (Ctrl+C)

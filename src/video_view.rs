@@ -17,6 +17,8 @@ pub enum VideoOverlayEvent {
     RotateCw,
     RotateCcw,
     ResetView,
+    ReloadGrowing,
+    PickReferenceMp4,
     Toast(String),
 }
 
@@ -47,13 +49,18 @@ pub fn draw_video_toolbar(
                 .show(ui, |ui| {
                     ui.set_width(bar_w - 28.0);
 
-                    // Row 1: 可拖拽/点击精确跳转的时间进度条
+                    // Row 1: 可拖拽/点击精确跳转的时间进度条（支持未知时长的未完成视频按百分比拖动）
                     let dur = video.duration.max(0.0);
-                    let pos = video.time_pos.clamp(0.0, dur.max(0.001));
-                    let frac = if dur > 0.01 {
+                    let has_dur = dur > 0.01;
+                    let pos = if has_dur {
+                        video.time_pos.clamp(0.0, dur)
+                    } else {
+                        video.time_pos.max(0.0)
+                    };
+                    let frac = if has_dur {
                         (pos / dur).clamp(0.0, 1.0) as f32
                     } else {
-                        0.0
+                        (video.percent_pos / 100.0).clamp(0.0, 1.0) as f32
                     };
 
                     ui.horizontal(|ui| {
@@ -64,7 +71,13 @@ pub fn draw_video_toolbar(
                                 .color(Color32::from_rgb(215, 224, 240)),
                         );
 
-                        let slider_w = (ui.available_width() - 56.0).max(120.0);
+                        let right_lbl = if has_dur {
+                            format_duration(dur)
+                        } else {
+                            "未知时长".to_string()
+                        };
+                        let right_w = if has_dur { 56.0 } else { 66.0 };
+                        let slider_w = (ui.available_width() - right_w).max(120.0);
                         let (track_rect, resp) = ui.allocate_exact_size(
                             Vec2::new(slider_w, 18.0),
                             Sense::click_and_drag(),
@@ -85,8 +98,12 @@ pub fn draw_video_toolbar(
 
                         let fill_x = bg_r.left() + bg_r.width() * frac;
                         let fill_r = Rect::from_min_max(bg_r.min, Pos2::new(fill_x, bg_r.max.y));
-                        ui.painter()
-                            .rect_filled(fill_r, 3.0, Color32::from_rgb(56, 152, 255));
+                        let bar_color = if video.play_mode.is_rescued_or_tolerant() {
+                            Color32::from_rgb(245, 166, 35)
+                        } else {
+                            Color32::from_rgb(56, 152, 255)
+                        };
+                        ui.painter().rect_filled(fill_r, 3.0, bar_color);
 
                         // 进度圆点手柄
                         let knob_r = if resp.hovered() || resp.dragged() {
@@ -100,11 +117,15 @@ pub fn draw_video_toolbar(
                             Color32::WHITE,
                         );
 
-                        // 悬停时间预览气泡 + 点击/拖拽即时跳转
-                        if resp.hovered() && dur > 0.01 {
+                        // 悬停时间/百分比预览气泡 + 点击/拖拽即时跳转
+                        if resp.hovered() {
                             if let Some(hp) = resp.hover_pos() {
                                 let hf = ((hp.x - bg_r.left()) / bg_r.width()).clamp(0.0, 1.0) as f64;
-                                let preview_t = format_duration(hf * dur);
+                                let preview_t = if has_dur {
+                                    format_duration(hf * dur)
+                                } else {
+                                    format!("{:.0}%", hf * 100.0)
+                                };
                                 let tip_pos = Pos2::new(hp.x, bg_r.top() - 16.0);
                                 ui.painter().text(
                                     tip_pos,
@@ -115,15 +136,19 @@ pub fn draw_video_toolbar(
                                 );
                             }
                         }
-                        if (resp.clicked() || resp.dragged()) && dur > 0.01 {
+                        if resp.clicked() || resp.dragged() {
                             if let Some(p) = resp.interact_pointer_pos() {
                                 let nf = ((p.x - bg_r.left()) / bg_r.width()).clamp(0.0, 1.0) as f64;
-                                video.seek_absolute(nf * dur);
+                                if has_dur {
+                                    video.seek_absolute(nf * dur);
+                                } else {
+                                    video.seek_percent(nf * 100.0);
+                                }
                             }
                         }
 
                         ui.label(
-                            RichText::new(format_duration(dur))
+                            RichText::new(right_lbl)
                                 .size(11.5)
                                 .monospace()
                                 .color(Color32::from_rgb(155, 164, 180)),
@@ -238,6 +263,40 @@ pub fn draw_video_toolbar(
                             if v_btn(ui, "音轨", "切换音轨 (A)").clicked() {
                                 let msg = video.cycle_audio_track();
                                 ev = VideoOverlayEvent::Toast(msg);
+                            }
+                        }
+                        if video.is_partial_file || video.play_mode.is_rescued_or_tolerant() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("⟳ 续载")
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(255, 210, 115)),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(217, 130, 24, 42))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("重新加载持续增长中的下载文件并保持当前播放进度 (F5)")
+                                .clicked()
+                            {
+                                ev = VideoOverlayEvent::ReloadGrowing;
+                            }
+                        }
+                        if video.needs_reference_mp4 {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("参考修复")
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(48, 120, 240))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("选择同源完整 MP4 参考视频重建索引预览")
+                                .clicked()
+                            {
+                                ev = VideoOverlayEvent::PickReferenceMp4;
                             }
                         }
 
@@ -359,6 +418,13 @@ pub fn draw_video_info_panel(video: &VideoEngine, ctx: &egui::Context, canvas_re
                     }
                     v_info_row(ui, "硬件加速", &m.hwdec_current);
                     v_info_row(ui, "渲染后端", m.render_backend);
+                    v_info_row(ui, "播放策略", &video.play_mode.summary());
+                    if video.probe_report.has_download_suffix {
+                        v_info_row(ui, "下载状态", "未完成临时文件（支持 F5 续载）");
+                    }
+                    if let Some(kind) = video.probe_report.container {
+                        v_info_row(ui, "魔数识别", kind.label());
+                    }
                     if !m.audio_tracks.is_empty() {
                         v_info_row(ui, "音轨数量", &format!("{} 条", m.audio_tracks.len()));
                     }
