@@ -5,6 +5,7 @@ mod cad;
 mod cad_view;
 mod decoder;
 mod exif_meta;
+mod gallery;
 mod heic;
 mod pdf;
 mod scanner;

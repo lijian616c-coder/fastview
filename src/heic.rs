@@ -82,10 +82,37 @@ pub fn decode_heic_full(path: &Path, max_dim: u32) -> Result<HeicDecoded, String
     decode_heic_dual(path, max_dim, false)
 }
 
-/// 快速解码 HEIC / HEIF / HIF / AVIF 缩略图（优先利用 WIC 内嵌缩略图）
+/// 快速解码 HEIC / HEIF / HIF / AVIF 缩略图（优先使用纯 Rust 极速引擎）
 pub fn decode_heic_thumbnail(path: &Path, thumb_max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let decoded = decode_heic_dual(path, thumb_max_dim, true)?;
     Ok((decoded.width, decoded.height, decoded.rgba))
+}
+
+/// 专供多核并发图库线程池使用的 HEIC 缩略图解码：
+/// 每张图内部固定 1 线程（避免 N 个图库线程同时争抢全局 Rayon 池导致上下文切换开销），
+/// 让 8–12 个图库线程真并行解码 8–12 张不同 HEIC 照片，吞吐量最大化！
+pub fn decode_heic_thumbnail_for_pool(
+    path: &Path,
+    thumb_max_dim: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_avif = ext == "avif" || detect_heif_ftyp_magic(path) == Some("AVIF");
+    if is_avif {
+        let decoded = decode_heic_dual(path, thumb_max_dim, true)?;
+        return Ok((decoded.width, decoded.height, decoded.rgba));
+    }
+
+    match decode_heic_rs_with_threads(path, thumb_max_dim, true, Some(1)) {
+        Ok(decoded) => Ok((decoded.width, decoded.height, decoded.rgba)),
+        Err(_) => {
+            let decoded = decode_heic_dual(path, thumb_max_dim, true)?;
+            Ok((decoded.width, decoded.height, decoded.rgba))
+        }
+    }
 }
 
 fn decode_heic_dual(path: &Path, max_dim: u32, is_thumb: bool) -> Result<HeicDecoded, String> {
@@ -147,10 +174,20 @@ pub fn extract_exif_tiff(path: &Path) -> Option<Vec<u8>> {
 
 /// 纯 Rust `heic-rs` 解码通道（支持网格分块并行解码，自动应用 irot/imir/clap 方向变换）
 pub fn decode_heic_rs(path: &Path, max_dim: u32, is_thumb: bool) -> Result<HeicDecoded, String> {
+    decode_heic_rs_with_threads(path, max_dim, is_thumb, None)
+}
+
+fn decode_heic_rs_with_threads(
+    path: &Path,
+    max_dim: u32,
+    is_thumb: bool,
+    threads: Option<usize>,
+) -> Result<HeicDecoded, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("无法读取文件: {}", e))?;
     let opts = heic_rs::DecodeOptions::default()
         .with_layout(heic_rs::PixelLayout::Rgba8)
-        .with_transforms(true);
+        .with_transforms(true)
+        .with_threads(threads);
     let img = heic_rs::decode(&bytes, &opts).map_err(|e| e.to_string())?;
     let orig_width = img.width;
     let orig_height = img.height;

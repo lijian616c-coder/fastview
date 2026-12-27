@@ -38,6 +38,9 @@ foreach ($ext in $videoExts) {
     Remove-Item -Path "$classes\SystemFileAssociations\$ext\shell\FastViewOpen" -Recurse -Force
 }
 
+Remove-Item -Path "$classes\Directory\shell\FastViewGallery" -Recurse -Force
+Remove-Item -Path "$classes\Directory\Background\shell\FastViewGallery" -Recurse -Force
+
 Remove-Item -Path "$classes\CLSID\$thumbClsid" -Recurse -Force
 Remove-Item -Path "HKLM:\Software\Classes\CLSID\$thumbClsid" -Recurse -Force
 Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" -Name $thumbClsid -Force

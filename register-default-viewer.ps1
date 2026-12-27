@@ -111,6 +111,19 @@ foreach ($ext in $videoExts) {
     Set-ItemProperty -Path "$vidCtx\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 }
 
+# 为文件夹与目录空白处注册右键菜单“使用 FastView 极速图库打开”（多核并发缩略图墙）
+$dirCtx = "$classes\Directory\shell\FastViewGallery"
+New-Item -Path "$dirCtx\command" -Force | Out-Null
+Set-ItemProperty -Path $dirCtx -Name "(Default)" -Value "使用 FastView 极速图库打开"
+Set-ItemProperty -Path $dirCtx -Name "Icon" -Value $iconSpec
+Set-ItemProperty -Path "$dirCtx\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
+
+$dirBgCtx = "$classes\Directory\Background\shell\FastViewGallery"
+New-Item -Path "$dirBgCtx\command" -Force | Out-Null
+Set-ItemProperty -Path $dirBgCtx -Name "(Default)" -Value "使用 FastView 极速图库打开"
+Set-ItemProperty -Path $dirBgCtx -Name "Icon" -Value $iconSpec
+Set-ItemProperty -Path "$dirBgCtx\command" -Name "(Default)" -Value "`"$exe`" `"%V`""
+
 Write-Output ">>> 3. 注册 Windows 资源管理器原生极速缩略图扩展 (fastview_thumb.dll)..."
 if (Test-Path $thumbDll) {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

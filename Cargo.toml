@@ -47,9 +47,11 @@ windows = { version = "0.62", features = [
     "Graphics_Imaging",
     "UI",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
     "Win32_System_WinRT",
+    "Win32_UI_Shell",
 ] }
 
 [profile.release]

@@ -3,6 +3,7 @@ use crate::cad::{self, CadEngine, CadOpenOutcome};
 use crate::cad_view::{self, CadCanvasEvent, CadSession};
 use crate::decoder::DecodedImage;
 use crate::exif_meta::format_bytes;
+use crate::gallery::{GalleryEngine, GalleryEvent, GalleryState};
 use crate::pdf::{
     self, detect_paper_label, quantize_render_dim, PdfDocInfo, PdfEngine, PdfOpenOutcome,
     PdfPageEntry, PdfRenderedPage, PDF_BASE_RENDER_DIM,
@@ -121,6 +122,10 @@ pub struct FastViewApp {
     cad_engine: CadEngine,
     cad: Option<CadSession>,
 
+    // 多核并发网格图库状态 (Gallery Grid Mode)
+    gallery_engine: GalleryEngine,
+    gallery: Option<GalleryState>,
+
     // 视频播放状态 (libmpv 全格式硬解)
     video: Option<VideoEngine>,
     pending_video: Option<(PathBuf, Vec<PathBuf>, usize)>,
@@ -163,6 +168,8 @@ impl FastViewApp {
         pdf_engine.bind_context(&cc.egui_ctx);
         let cad_engine = CadEngine::new();
         cad_engine.bind_context(&cc.egui_ctx);
+        let gallery_engine = GalleryEngine::new();
+        gallery_engine.bind_context(&cc.egui_ctx);
 
         let mut app = Self {
             list: ImageList::default(),
@@ -178,6 +185,8 @@ impl FastViewApp {
             page_jump_focus: false,
             cad_engine,
             cad: None,
+            gallery_engine,
+            gallery: None,
             video: None,
             pending_video: None,
             pending_video_copy: false,
@@ -302,6 +311,22 @@ impl FastViewApp {
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let clean = strip_unc_prefix(canonical);
+
+        // 打开文件夹直接进入多核并发 GPU 网格图库模式！
+        if clean.is_dir() {
+            self.schedule_close_video();
+            self.close_pdf();
+            self.close_cad();
+            self.list = ImageList::default();
+            self.active = None;
+            self.thumb_textures.clear();
+            self.cache.clear_all();
+            self.open_gallery(ctx, &clean, None, false);
+            return;
+        }
+
+        // 打开具体文件时收起图库视图
+        self.gallery = None;
 
         if clean.is_file() && video::is_video(&clean) {
             // 切换到视频播放模式，释放图片、PDF 与 CAD 缓存
@@ -474,6 +499,78 @@ impl FastViewApp {
         }
         if let Some(file) = dialog.pick_file() {
             self.open_path(ctx, &file);
+        }
+    }
+
+    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self
+            .gallery
+            .as_ref()
+            .map(|g| g.dir.as_path())
+            .or_else(|| self.current_file_path().and_then(|p| p.parent()))
+            .or(self.list.dir.as_deref())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.open_path(ctx, &folder);
+        }
+    }
+
+    fn open_gallery(
+        &mut self,
+        ctx: &egui::Context,
+        dir: &Path,
+        selected: Option<PathBuf>,
+        can_return_viewer: bool,
+    ) {
+        let state = GalleryState::open(dir, selected, can_return_viewer, &self.gallery_engine);
+        let dir_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| dir.to_string_lossy().to_string());
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+            "{} [图库 {} 项] - FastView",
+            dir_name,
+            state.all_items.len()
+        )));
+        self.gallery = Some(state);
+        self.last_error = None;
+    }
+
+    fn toggle_gallery(&mut self, ctx: &egui::Context) {
+        if let Some(gal) = &self.gallery {
+            if gal.can_return_viewer {
+                self.gallery = None;
+                self.refresh_viewer_title(ctx);
+            }
+            return;
+        }
+        let cur = self.current_file_path().map(|p| p.to_path_buf());
+        if let Some(dir) = cur
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .or_else(|| self.list.dir.clone())
+        {
+            let can_ret = self.has_active_content();
+            self.open_gallery(ctx, &dir, cur, can_ret);
+        } else {
+            self.open_folder_dialog(ctx);
+        }
+    }
+
+    fn refresh_viewer_title(&self, ctx: &egui::Context) {
+        if let Some(p) = self.current_file_path() {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("FastView");
+            ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} - FastView", name)));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Title("FastView 极速浏览".to_string()));
         }
     }
 
@@ -1088,6 +1185,24 @@ impl FastViewApp {
             self.last_mouse_move = Instant::now();
         }
 
+        // 图库模式下由 GalleryState::draw 负责网格按键导航，此处仅处理拖放、全屏与 Ctrl+O
+        if self.gallery.is_some() {
+            if !ctx.wants_keyboard_input() {
+                let (do_fs, do_open) = ctx.input(|i| {
+                    (
+                        i.key_pressed(Key::F) || i.key_pressed(Key::F11),
+                        i.modifiers.ctrl && i.key_pressed(Key::O),
+                    )
+                });
+                if do_fs {
+                    self.toggle_fullscreen(ctx);
+                } else if do_open {
+                    self.open_file_dialog(ctx);
+                }
+            }
+            return;
+        }
+
         // 存在弹窗或文本输入焦点时暂停全局单键快捷键
         if self.pdf_password.is_some()
             || self.page_jump_open
@@ -1349,6 +1464,9 @@ impl FastViewApp {
                             self.page_jump_input = (session.page_index + 1).to_string();
                             self.page_jump_focus = true;
                         }
+                    } else {
+                        // 图片 / 视频 / CAD 模式下按 G 一键瞬切多核并发网格图库！
+                        self.toggle_gallery(ctx);
                     }
                 }
                 "fit_width" => {
@@ -2106,9 +2224,10 @@ impl FastViewApp {
 
     fn draw_welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
         let mut open_clicked = false;
+        let mut folder_clicked = false;
         ui.allocate_new_ui(
             egui::UiBuilder::new()
-                .max_rect(Rect::from_center_size(rect.center(), Vec2::new(470.0, 236.0))),
+                .max_rect(Rect::from_center_size(rect.center(), Vec2::new(540.0, 246.0))),
             |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
@@ -2127,27 +2246,47 @@ impl FastViewApp {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "支持全格式图片 (含 HEIC/AVIF) · MP4/MPEG/MKV/MOV/AVI 视频 · PDF · CAD 2D (DWG/DXF)",
+                            "支持全格式图片 (含 HEIC/AVIF) · MP4/MPEG/MKV/MOV/AVI 视频 · PDF · CAD 2D · 多核并发图库",
                         )
                         .size(12.0)
                         .color(Color32::from_rgb(115, 122, 136)),
                     );
                     ui.add_space(22.0);
-                    let btn = egui::Button::new(
-                        RichText::new("打开图片 / 视频 / PDF / CAD (Ctrl+O)")
-                            .size(14.5)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(48, 120, 240))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(268.0, 40.0));
-                    if ui.add(btn).clicked() {
-                        open_clicked = true;
-                    }
+                    ui.horizontal(|ui| {
+                        let pad = ((ui.available_width() - 442.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        let btn = egui::Button::new(
+                            RichText::new("打开文件 (Ctrl+O)")
+                                .size(14.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(48, 120, 240))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(206.0, 40.0));
+                        if ui.add(btn).clicked() {
+                            open_clicked = true;
+                        }
+                        ui.add_space(12.0);
+                        let fbtn = egui::Button::new(
+                            RichText::new("📂 打开文件夹图库 (G)")
+                                .size(14.0)
+                                .color(Color32::from_rgb(232, 238, 250)),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(224.0, 40.0));
+                        if ui.add(fbtn).clicked() {
+                            folder_clicked = true;
+                        }
+                    });
                     ui.add_space(14.0);
                     ui.label(
                         RichText::new(
-                            "滚轮缩放 · ←/→ 切图翻页 · L 图层 · M 测距 · W 适宽 · G 跳页 · Esc 退出",
+                            "G 多核图库 · 滚轮缩放 · ←/→ 切图翻页 · L 图层 · M 测距 · W 适宽 · Esc 退出",
                         )
                         .size(11.5)
                         .color(Color32::from_rgb(105, 112, 126)),
@@ -2157,10 +2296,56 @@ impl FastViewApp {
         );
         if open_clicked {
             self.open_file_dialog(ctx);
+        } else if folder_clicked {
+            self.open_folder_dialog(ctx);
         }
     }
 
     fn draw_overlays(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        // 图库模式下仅渲染 Toast 浮层，避免单图悬浮 HUD 遮挡图库工具栏
+        if self.gallery.is_some() {
+            if let Some((msg, at)) = &self.toast {
+                let age = at.elapsed().as_secs_f32();
+                if age < 2.2 {
+                    let alpha = if age > 1.7 {
+                        ((2.2 - age) / 0.5).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    egui::Area::new(egui::Id::new("fv_toast"))
+                        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -32.0))
+                        .order(egui::Order::Tooltip)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(
+                                    18,
+                                    22,
+                                    30,
+                                    (230.0 * alpha) as u8,
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .size(13.0)
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                240,
+                                                244,
+                                                252,
+                                                (255.0 * alpha) as u8,
+                                            )),
+                                    );
+                                });
+                        });
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else {
+                    self.toast = None;
+                }
+            }
+            return;
+        }
+
         let has_content = self.has_active_content();
         let cad_keep_hud = self
             .cad
@@ -2681,6 +2866,7 @@ impl FastViewApp {
             let mut cmd_fullscreen = false;
             let mut cmd_fit_width = false;
             let mut cmd_toggle_jump = false;
+            let mut cmd_gallery = false;
 
             egui::Area::new(egui::Id::new("fv_bottom_toolbar"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom_offset))
@@ -2758,6 +2944,9 @@ impl FastViewApp {
                                 };
                                 if tb_toggle(ui, "缩略图", self.show_thumbs, thumb_tip).clicked() {
                                     self.show_thumbs = !self.show_thumbs;
+                                }
+                                if !is_pdf && tb_btn(ui, "图库", "多核并发网格图库墙 (G)").clicked() {
+                                    cmd_gallery = true;
                                 }
                                 let info_tip = if is_pdf {
                                     "PDF 文档与页面信息 (I)"
@@ -2851,6 +3040,9 @@ impl FastViewApp {
                 } else {
                     self.set_fit_width(canvas_rect);
                 }
+            }
+            if cmd_gallery {
+                self.toggle_gallery(ctx);
             }
             if cmd_open {
                 self.open_file_dialog(ctx);
@@ -3969,16 +4161,25 @@ impl eframe::App for FastViewApp {
         // 1C. PDF 高倍放大防抖重渲，始终保持文字矢量锐利
         self.maybe_upgrade_pdf_dpi(ctx);
 
+        // 1E. 拉取后台多核并发图库解码完成的缩略图并批量上传 GPU
+        if let Some(gal) = &mut self.gallery {
+            gal.poll_uploads(ctx, &self.gallery_engine);
+        }
+
         // 2. 推进动图帧
         self.tick_animation(ctx);
 
         // 3. 渲染主画布（全窗口无多余边框）
         let mut canvas_rect = Rect::NOTHING;
         let mut cad_event = CadCanvasEvent::None;
+        let mut gal_event = GalleryEvent::None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                if let Some(cad_s) = &mut self.cad {
+                if let Some(gal) = &mut self.gallery {
+                    canvas_rect = ui.max_rect();
+                    gal_event = gal.draw(ui, ctx, &self.gallery_engine);
+                } else if let Some(cad_s) = &mut self.cad {
                     let light = self.bg_mode == BgMode::Light;
                     let (r, ev) = cad_view::draw_cad_canvas(
                         cad_s,
@@ -3993,6 +4194,42 @@ impl eframe::App for FastViewApp {
                     canvas_rect = self.draw_image_canvas(ui, ctx);
                 }
             });
+
+        match gal_event {
+            GalleryEvent::None => {}
+            GalleryEvent::OpenItem(p) => self.open_path(ctx, &p),
+            GalleryEvent::ReturnToViewer => {
+                self.gallery = None;
+                self.refresh_viewer_title(ctx);
+            }
+            GalleryEvent::PickFolder => self.open_folder_dialog(ctx),
+            GalleryEvent::RevealInExplorer(p) => {
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", p.display()))
+                        .spawn();
+                }
+            }
+            GalleryEvent::CopyPath(p) => {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if cb.set_text(p.to_string_lossy().to_string()).is_ok() {
+                        self.set_toast("已复制文件路径");
+                    }
+                }
+            }
+            GalleryEvent::DeleteToTrash(p) => match trash::delete(&p) {
+                Ok(()) => {
+                    if let Some(gal) = &mut self.gallery {
+                        gal.remove_item(&p);
+                    }
+                    self.cache.invalidate(&p);
+                    self.set_toast("已移入回收站");
+                }
+                Err(e) => self.set_toast(format!("删除失败: {}", e)),
+            },
+            GalleryEvent::Toast(msg) => self.set_toast(msg),
+        }
 
         match cad_event {
             CadCanvasEvent::None => {}

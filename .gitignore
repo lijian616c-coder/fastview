@@ -3,7 +3,7 @@
 *.pdb
 
 # Local compiled binary & runtime DLLs (distributed via GitHub Releases instead of git history)
-/fastview.exe
+/*.exe
 /*.dll
 
 # Machine-specific Cargo linker config (avoid leaking local paths)

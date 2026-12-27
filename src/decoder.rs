@@ -127,6 +127,12 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage, String> {
 
 /// 快速解码缩略图（供底部缩略图栏使用，低内存消耗、毫秒级极速出图）
 pub fn decode_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_thumbnail_sized(path, THUMB_MAX_DIM)
+}
+
+/// 按指定最大边长极速解码图像缩略图（供底部缩略图栏与多核并发网格图库共享）
+pub fn decode_thumbnail_sized(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let target = max_dim.max(32);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -135,18 +141,18 @@ pub fn decode_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 
     if ext == "svg" {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        return rasterize_svg(&bytes, THUMB_MAX_DIM);
+        return rasterize_svg(&bytes, target);
     }
 
     if crate::heic::is_heic_family_ext(&ext) {
-        return crate::heic::decode_heic_thumbnail(path, THUMB_MAX_DIM);
+        return crate::heic::decode_heic_thumbnail(path, target);
     }
 
     let meta = ImageMeta::read_exif(path);
 
     // JPEG 优先尝试 <0.5ms 秒抽 EXIF APP1 内嵌缩略图（跳过 24MP+ 全图解码与缩放）
     if matches!(ext.as_str(), "jpg" | "jpeg" | "jfif") {
-        if let Some(fast) = try_extract_jpeg_exif_thumb(path, meta.orientation) {
+        if let Some(fast) = try_extract_jpeg_exif_thumb(path, meta.orientation, target) {
             return Ok(fast);
         }
     }
@@ -158,7 +164,7 @@ pub fn decode_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         Ok(r) => r,
         Err(e) => {
             if crate::heic::detect_heif_ftyp_magic(path).is_some() {
-                return crate::heic::decode_heic_thumbnail(path, THUMB_MAX_DIM);
+                return crate::heic::decode_heic_thumbnail(path, target);
             }
             return Err(e.to_string());
         }
@@ -168,15 +174,15 @@ pub fn decode_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         Ok(img) => img,
         Err(e) => {
             if crate::heic::detect_heif_ftyp_magic(path).is_some() {
-                return crate::heic::decode_heic_thumbnail(path, THUMB_MAX_DIM);
+                return crate::heic::decode_heic_thumbnail(path, target);
             }
             return Err(e.to_string());
         }
     };
 
-    // 先极速缩至 160px，再做 EXIF 方向纠偏（比先转大图再 Lanczos3 缩小快 10–30 倍）
+    // 先极速缩至目标尺寸，再做 EXIF 方向纠偏（比先转大图再 Lanczos3 缩小快 10–30 倍）
     let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
-    let (dst_w, dst_h) = crate::heic::fit_dimensions(orig_w, orig_h, THUMB_MAX_DIM);
+    let (dst_w, dst_h) = crate::heic::fit_dimensions(orig_w, orig_h, target);
     let small = if orig_w > dst_w * 2 || orig_h > dst_h * 2 {
         let rgba = dyn_img.to_rgba8();
         let down =
@@ -210,7 +216,11 @@ pub fn make_thumb_from_decoded(img: &DecodedImage) -> Option<(u32, u32, Vec<u8>)
 }
 
 /// 扫描 JPEG 前 64KB 内的 EXIF APP1 段，秒抽内嵌小缩略图（失败自动回退完整解码）
-fn try_extract_jpeg_exif_thumb(path: &Path, orientation: u32) -> Option<(u32, u32, Vec<u8>)> {
+fn try_extract_jpeg_exif_thumb(
+    path: &Path,
+    orientation: u32,
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
     use std::io::Read;
     let mut file = File::open(path).ok()?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -253,7 +263,7 @@ fn try_extract_jpeg_exif_thumb(path: &Path, orientation: u32) -> Option<(u32, u3
                                     let (dw, dh) = crate::heic::fit_dimensions(
                                         t_img.width(),
                                         t_img.height(),
-                                        THUMB_MAX_DIM,
+                                        max_dim,
                                     );
                                     let scaled = if dw != t_img.width() || dh != t_img.height() {
                                         t_img.resize_exact(dw, dh, FilterType::Triangle)
