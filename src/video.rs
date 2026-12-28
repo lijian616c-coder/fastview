@@ -497,6 +497,62 @@ pub struct TrackInfo {
     pub label: String,
 }
 
+/// GPU 暗场去色块 / 去色带强度档位（实时作用于 libmpv 着色器，暂停时也可瞬时 A/B 对比）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebandMode {
+    /// 关闭（100% 原始像素直出）
+    Off,
+    /// 轻度（默认开启：保留清晰细节与胶片质感，柔化轻微 8-bit 暗部断层）
+    Light,
+    /// 标准（适合主流流媒体 WEB-DL / 压制电影的明显暗场色块）
+    Standard,
+    /// 强力（针对低码率重度暗场宏块与严重色彩断层强力抹平）
+    Strong,
+}
+
+impl DebandMode {
+    pub fn next(self) -> Self {
+        match self {
+            DebandMode::Off => DebandMode::Light,
+            DebandMode::Light => DebandMode::Standard,
+            DebandMode::Standard => DebandMode::Strong,
+            DebandMode::Strong => DebandMode::Off,
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        self != DebandMode::Off
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DebandMode::Off => "关",
+            DebandMode::Light => "轻度",
+            DebandMode::Standard => "标准",
+            DebandMode::Strong => "强力",
+        }
+    }
+
+    pub fn short_btn_label(self) -> &'static str {
+        match self {
+            DebandMode::Off => "去色块",
+            DebandMode::Light => "去色块:轻",
+            DebandMode::Standard => "去色块:中",
+            DebandMode::Strong => "去色块:强",
+        }
+    }
+
+    /// 返回 (deband, iterations, threshold, range, grain) 对应 libmpv 属性值
+    pub fn mpv_params(self) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+        match self {
+            DebandMode::Off => ("no", "1", "32", "16", "0"),
+            DebandMode::Light => ("yes", "1", "35", "16", "24"),
+            DebandMode::Standard => ("yes", "2", "48", "18", "36"),
+            DebandMode::Strong => ("yes", "4", "64", "22", "48"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VideoMeta {
     pub file_size: u64,
@@ -536,6 +592,7 @@ pub struct VideoEngine {
     pub muted: bool,
     pub speed: f64,
     pub loop_file: bool,
+    pub deband_mode: DebandMode,
     pub has_frame: bool,
     pub eof_reached: bool,
     pub meta: VideoMeta,
@@ -564,7 +621,9 @@ impl VideoEngine {
             return Err("无法创建 libmpv 播放实例".to_string());
         }
 
-        // 配置 libmpv 核心参数（硬件解码 + 外部字幕自动加载 + 不弹独立窗口 + 零阻塞时间偏移）
+        // 配置 libmpv 核心参数（硬件解码 + 16-bit 浮点高精度着色 + 防断层抖动 + 轻度暗场去色块）
+        let default_deband = DebandMode::Light;
+        let (db_on, db_iter, db_thr, db_rng, db_grn) = default_deband.mpv_params();
         let opts: &[(&str, &str)] = &[
             ("vo", "libmpv"),
             ("hwdec", "auto-copy"),
@@ -578,6 +637,14 @@ impl VideoEngine {
             ("video-timing-offset", "0"),
             ("volume-max", "150"),
             ("demuxer-max-bytes", "64MiB"),
+            ("fbo-format", "rgba16f"),
+            ("dither-depth", "auto"),
+            ("dither", "fruit"),
+            ("deband", db_on),
+            ("deband-iterations", db_iter),
+            ("deband-threshold", db_thr),
+            ("deband-range", db_rng),
+            ("deband-grain", db_grn),
         ];
         for &(k, v) in opts {
             set_option_str(&api, handle, k, v);
@@ -649,6 +716,7 @@ impl VideoEngine {
             muted: false,
             speed: 1.0,
             loop_file: false,
+            deband_mode: default_deband,
             has_frame: false,
             eof_reached: false,
             meta: VideoMeta {
@@ -875,6 +943,31 @@ impl VideoEngine {
         self.run_command(&["loadfile", &path_str, "replace"]);
         self.set_paused(false);
         self.wakeup.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn set_deband_mode(&mut self, mode: DebandMode) {
+        self.deband_mode = mode;
+        let (db_on, db_iter, db_thr, db_rng, db_grn) = mode.mpv_params();
+        self.set_string("deband", db_on);
+        if mode.is_on() {
+            self.set_string("deband-iterations", db_iter);
+            self.set_string("deband-threshold", db_thr);
+            self.set_string("deband-range", db_rng);
+            self.set_string("deband-grain", db_grn);
+        }
+        // 即使当前视频处于暂停状态也立即触发 GPU 重渲当前帧，便于实时 A/B 对比效果
+        self.wakeup.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn cycle_deband_mode(&mut self) -> String {
+        let next = self.deband_mode.next();
+        self.set_deband_mode(next);
+        match next {
+            DebandMode::Off => "暗场去色块 (Deband): 关闭（原画直出）".to_string(),
+            DebandMode::Light => "暗场去色块 (Deband): 轻度（保细节柔化断层）".to_string(),
+            DebandMode::Standard => "暗场去色块 (Deband): 标准（流媒体暗场优化）".to_string(),
+            DebandMode::Strong => "暗场去色块 (Deband): 强力（重度低码率暗块修复）".to_string(),
+        }
     }
 
     fn apply_normal_options(&self) {
@@ -1772,7 +1865,39 @@ mod tests {
             assert!(!h.is_null(), "mpv_create must succeed");
             set_option_str(&api, h, "vo", "libmpv");
             set_option_str(&api, h, "ao", "null");
+            set_option_str(&api, h, "fbo-format", "rgba16f");
+            set_option_str(&api, h, "dither-depth", "auto");
+            set_option_str(&api, h, "dither", "fruit");
             assert_eq!((api.initialize)(h), 0, "mpv_initialize must succeed");
+
+            // 校验 4 档 GPU 暗场去色块 (Deband) 属性在真实 libmpv-2.dll 上均合法生效
+            for mode in [
+                DebandMode::Off,
+                DebandMode::Light,
+                DebandMode::Standard,
+                DebandMode::Strong,
+            ] {
+                let (on, iter, thr, rng, grn) = mode.mpv_params();
+                for &(k, v) in &[
+                    ("deband", on),
+                    ("deband-iterations", iter),
+                    ("deband-threshold", thr),
+                    ("deband-range", rng),
+                    ("deband-grain", grn),
+                ] {
+                    let ck = CString::new(k).unwrap();
+                    let cv = CString::new(v).unwrap();
+                    let r = (api.set_property_string)(h, ck.as_ptr(), cv.as_ptr());
+                    assert_eq!(
+                        r,
+                        0,
+                        "mpv_set_property_string({}={}) failed: {}",
+                        k,
+                        v,
+                        api.err_str(r)
+                    );
+                }
+            }
 
             // 验证软件渲染上下文创建与释放（无需 OpenGL 窗口即可在 headless 测试验证）
             let api_type = CString::new("sw").unwrap();

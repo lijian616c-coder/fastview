@@ -31,7 +31,7 @@ pub fn draw_video_toolbar(
     zoom: f32,
 ) -> VideoOverlayEvent {
     let mut ev = VideoOverlayEvent::None;
-    let bar_w = (canvas_rect.width() - 48.0).clamp(520.0, 920.0);
+    let bar_w = (canvas_rect.width() - 48.0).clamp(520.0, 980.0);
     let multi = video.siblings.len() > 1;
 
     egui::Area::new(egui::Id::new("fv_video_toolbar"))
@@ -252,6 +252,18 @@ pub fn draw_video_toolbar(
                             });
                         }
 
+                        if v_toggle(
+                            ui,
+                            video.deband_mode.short_btn_label(),
+                            video.deband_mode.is_on(),
+                            "暗场去色块 / 去色带 (D：关 / 轻度 / 标准 / 强力，暂停时也可实时对比)",
+                        )
+                        .clicked()
+                        {
+                            let msg = video.cycle_deband_mode();
+                            ev = VideoOverlayEvent::Toast(msg);
+                        }
+
                         if !video.meta.sub_tracks.is_empty() {
                             let sub_active = video.meta.current_sid > 0;
                             if v_toggle(ui, "字幕", sub_active, "切换/开关字幕轨 (S)").clicked() {
@@ -418,6 +430,11 @@ pub fn draw_video_info_panel(video: &VideoEngine, ctx: &egui::Context, canvas_re
                     }
                     v_info_row(ui, "硬件加速", &m.hwdec_current);
                     v_info_row(ui, "渲染后端", m.render_backend);
+                    v_info_row(
+                        ui,
+                        "暗场去色块",
+                        &format!("{} (D 键切换)", video.deband_mode.label()),
+                    );
                     v_info_row(ui, "播放策略", &video.play_mode.summary());
                     if video.probe_report.has_download_suffix {
                         v_info_row(ui, "下载状态", "未完成临时文件（支持 F5 续载）");

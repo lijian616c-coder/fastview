@@ -4,7 +4,7 @@ default-members = [".", "thumb-ext"]
 
 [package]
 name = "fastview"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2021"
 authors = ["lijian616c-coder"]
 license = "MIT"

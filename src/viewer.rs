@@ -1289,6 +1289,9 @@ impl FastViewApp {
                 if i.key_pressed(Key::A) {
                     actions.push("vid_audio");
                 }
+                if i.key_pressed(Key::D) {
+                    actions.push("vid_deband");
+                }
             } else {
                 if i.key_pressed(Key::ArrowRight)
                     || i.key_pressed(Key::D)
@@ -1622,6 +1625,12 @@ impl FastViewApp {
                 "vid_audio" => {
                     if let Some(v) = &mut self.video {
                         let msg = v.cycle_audio_track();
+                        self.set_toast(msg);
+                    }
+                }
+                "vid_deband" => {
+                    if let Some(v) = &mut self.video {
+                        let msg = v.cycle_deband_mode();
                         self.set_toast(msg);
                     }
                 }
